@@ -1,13 +1,13 @@
 """Cloudflare Access origin check for the catalog explorer.
 
-Cloudflare Access only protects traffic that comes through Cloudflare. The Railway origin is reachable without it (a
-generated ``*.up.railway.app`` domain, or Railway's edge with a spoofed ``Host`` header), so this ASGI wrapper refuses
-every request that does not carry a valid ``Cf-Access-Jwt-Assertion``: an RS256 token signed by the team's Access
+Cloudflare Access only protects traffic that comes through Cloudflare. The origin can be reached without it (a host's
+own endpoint, or a direct connection to the origin under the public hostname), so this ASGI wrapper refuses every
+request that does not carry a valid ``Cf-Access-Jwt-Assertion``: an RS256 token signed by the team's Access
 keys, for this application's AUD tag, from the team's issuer, and not expired.
 
 The check fails closed. With any of ``CF_ACCESS_TEAM_DOMAIN``, ``CF_ACCESS_AUD`` or ``QUERY_LOG_SALT`` unset, every
 request is refused. The one exemption is ``GET /healthz`` (exact path), which returns the served ``library.db`` version
-and no catalog data, for Railway's healthcheck and the refresh job.
+and no catalog data, for the deploy job's post-deploy check.
 
 Request logs carry a keyed hash of the verified identity, never the email, so the logs do not become a store of
 DJs' personal data.

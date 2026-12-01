@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.aws-sam/
 
 # Virtual environments
 .venv/
@@ -21,15 +22,6 @@ build/
 # Environment
 .env
 .env.*
-
-# Model weights and audio fixtures fetched at run time
-weights/
-*.wav
-*.flac
-*.mp3
-!tests/fixtures/**/*.wav
-!tests/fixtures/**/*.flac
-!tests/fixtures/**/*.mp3
 
 # macOS
 .DS_Store

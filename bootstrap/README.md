@@ -1,0 +1,44 @@
+# Bootstrap stack: `catalog-explorer-deploy`
+
+`deploy-role.yaml` holds what CI must never create or change: the ACM certificate for `catalog.wxyc.org`, the API Gateway custom domain that uses it, and `wxyc-catalog-explorer-deploy`, the least-privilege role GitHub Actions assumes over OIDC to deploy the `catalog-explorer` SAM stack. An admin deploys it once by hand, and again only when the role's permissions change.
+
+## What the role can and cannot do
+
+- **Trust:** only `repo:WXYC/catalog-explorer:ref:refs/heads/main`, by exact match (`StringEquals`). No other branch, tag or fork PR can assume it.
+- **Grants:** CloudFormation on `stack/catalog-explorer/*` plus change sets and the SAM transform; the SAM managed bucket; `lambda:*`, alarms, logs and SNS on `catalog-explorer*` names; HTTP APIs; and the API mappings of `catalog.wxyc.org`.
+  - The HTTP API grant (`/apis/*`) is **account-wide over HTTP APIs**. An API's id is generated at creation, so there is no tighter ARN.
+- **IAM:** an explicit action list, on SAM's generated execution role only (`catalog-explorer-CatalogExplorerFunctionRole-*`).
+  - The role itself is named outside that pattern, so it **cannot edit its own policy or trust**. wxyc-canary's role can (WXYC/wxyc-canary#133).
+  - `tests/unit/test_bootstrap.py` and `simulate-deploy-role.sh` both check this.
+- **No OIDC provider:** the template declares none. The account's single provider belongs to the `wxyc-canary-deploy` stack, and this template references it by its derived ARN, as discogs-etl does. Extracting it into a shared stack is WXYC/wxyc-canary#132.
+
+## Deploy (admin, once)
+
+```sh
+aws sso login --profile wxyc-api    # opens a browser
+
+# 1. Create the stack. It waits on certificate validation, so leave it running.
+aws cloudformation deploy --profile wxyc-api --region us-east-1 \
+  --stack-name catalog-explorer-deploy \
+  --template-file bootstrap/deploy-role.yaml \
+  --capabilities CAPABILITY_NAMED_IAM
+
+# 2. In another shell, read the validation record, then add it in Cloudflare as a CNAME, DNS only (grey cloud).
+aws acm describe-certificate --profile wxyc-api --region us-east-1 \
+  --certificate-arn "$(aws acm list-certificates --profile wxyc-api --region us-east-1 \
+      --query "CertificateSummaryList[?DomainName=='catalog.wxyc.org'].CertificateArn | [0]" --output text)" \
+  --query 'Certificate.DomainValidationOptions[0].ResourceRecord'
+
+# 3. Once step 1 finishes, read the outputs.
+aws cloudformation describe-stacks --profile wxyc-api --region us-east-1 \
+  --stack-name catalog-explorer-deploy --query 'Stacks[0].Outputs'
+
+# 4. Check the role's permissions, including that it cannot edit itself.
+./bootstrap/simulate-deploy-role.sh
+```
+
+Then:
+- Set `DeployRoleArn` as the `AWS_DEPLOY_ROLE_ARN` GitHub variable.
+- Point the Cloudflare record `catalog` at `RegionalDomainName`: a **proxied** CNAME, with SSL/TLS **Full (strict)** for the host. API Gateway serves the ACM certificate.
+
+Keep the validation CNAME in place: ACM uses it to renew the certificate.

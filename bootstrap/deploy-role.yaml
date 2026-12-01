@@ -1,0 +1,195 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  catalog-explorer bootstrap: the catalog.wxyc.org certificate and API Gateway custom domain, and the
+  least-privilege GitHub Actions OIDC role that deploys the catalog-explorer SAM stack. Deployed once, by hand,
+  with admin credentials, as stack catalog-explorer-deploy. See bootstrap/README.md.
+
+# This stack does NOT declare the GitHub OIDC provider. That resource is account-global and unique per URL, and it
+# is owned by the wxyc-canary-deploy stack (WXYC/wxyc-canary bootstrap/deploy-role.yaml); a second declaration fails
+# with EntityAlreadyExists. This is its third adopter, after wxyc-canary and discogs-etl; extracting it into a shared
+# stack was deliberately deferred to WXYC/wxyc-canary#132.
+#
+# The role is named wxyc-catalog-explorer-deploy, OUTSIDE every resource pattern it is granted. Its IAM grant covers
+# only the SAM-generated execution role (catalog-explorer-CatalogExplorerFunctionRole-*), so the role cannot edit its
+# own policy or trust. wxyc-canary's role can (WXYC/wxyc-canary#133); tests/unit/test_bootstrap.py and
+# simulate-deploy-role.sh both pin that this one cannot.
+
+Parameters:
+  GitHubOrg:
+    Type: String
+    Default: WXYC
+  RepoName:
+    Type: String
+    Default: catalog-explorer
+  OidcProviderArn:
+    Type: String
+    Default: ''
+    Description: >
+      ARN of the account's GitHub Actions OIDC provider. Leave empty to derive the well-known ARN for this account.
+  SamManagedBucket:
+    Type: String
+    Default: aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi
+    Description: >
+      Existing SAM artifact bucket. Deploys use --s3-bucket, never --resolve-s3, which reconciles the
+      aws-sam-cli-managed-default stack this role may not touch.
+  DomainName:
+    Type: String
+    Default: catalog.wxyc.org
+
+Conditions:
+  DeriveOidcProviderArn: !Equals [!Ref OidcProviderArn, '']
+
+Resources:
+  # DNS validation without a Route 53 zone (wxyc.org is on Cloudflare): stack creation waits until the validation
+  # CNAME, shown by `aws acm describe-certificate`, is added in Cloudflare (DNS only, not proxied).
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+
+  CustomDomain:
+    Type: AWS::ApiGatewayV2::DomainName
+    Properties:
+      DomainName: !Ref DomainName
+      DomainNameConfigurations:
+        - CertificateArn: !Ref Certificate
+          EndpointType: REGIONAL
+          SecurityPolicy: TLS_1_2
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: wxyc-catalog-explorer-deploy
+      Description: !Sub GitHub Actions OIDC role for ${GitHubOrg}/${RepoName} (main only).
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - DeriveOidcProviderArn
+                - !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+                - !Ref OidcProviderArn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Exact match on the ref: no other branch, tag or fork PR can assume this role.
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubOrg}/${RepoName}:ref:refs/heads/main
+      Policies:
+        - PolicyName: catalog-explorer-sam-deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # --- CloudFormation / SAM plumbing (as wxyc-canary and discogs-etl) ---
+              - Sid: CfnStack
+                Effect: Allow
+                Action: cloudformation:*
+                Resource:
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/catalog-explorer/*
+                  # DescribeChangeSet/ExecuteChangeSet authorize against the changeSet ARN, which cannot be
+                  # scoped to a stack. Change sets are ephemeral deploy artifacts.
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*
+              - Sid: CfnListDescribe
+                Effect: Allow
+                Action: [cloudformation:ListStacks, cloudformation:ValidateTemplate]
+                Resource: '*'
+              - Sid: SamTransform
+                Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+              - Sid: SamBucket
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource:
+                  - !Sub arn:aws:s3:::${SamManagedBucket}
+                  - !Sub arn:aws:s3:::${SamManagedBucket}/*
+
+              # --- Stack resources ---
+              - Sid: Lambda
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:catalog-explorer*
+              - Sid: HttpApi
+                # An HTTP API's id is generated at creation, so there is no tighter ARN than /apis/*: this grant is
+                # account-wide over HTTP APIs. /tags/* is SAM tagging the API.
+                Effect: Allow
+                Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+                Resource:
+                  - !Sub arn:aws:apigateway:${AWS::Region}::/apis
+                  - !Sub arn:aws:apigateway:${AWS::Region}::/apis/*
+                  - !Sub arn:aws:apigateway:${AWS::Region}::/tags/*
+              - Sid: ApiMapping
+                # Only the mappings of this one domain. The domain itself is this bootstrap stack's; the deploy may
+                # read it (the ApiMapping handler can) but not change it.
+                Effect: Allow
+                Action: [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:DELETE]
+                Resource:
+                  - !Sub arn:aws:apigateway:${AWS::Region}::/domainnames/${DomainName}/apimappings
+                  - !Sub arn:aws:apigateway:${AWS::Region}::/domainnames/${DomainName}/apimappings/*
+              - Sid: DomainRead
+                Effect: Allow
+                Action: apigateway:GET
+                Resource: !Sub arn:aws:apigateway:${AWS::Region}::/domainnames/${DomainName}
+              - Sid: Sns
+                Effect: Allow
+                Action: sns:*
+                Resource:
+                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:catalog-explorer-alerts
+                  # The email subscription's ARN is the topic ARN plus a UUID.
+                  - !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:catalog-explorer-alerts:*
+              - Sid: Alarms
+                Effect: Allow
+                Action: [cloudwatch:PutMetricAlarm, cloudwatch:DeleteAlarms, cloudwatch:DescribeAlarms]
+                Resource: !Sub arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:catalog-explorer-*
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  [
+                    logs:CreateLogGroup,
+                    logs:DeleteLogGroup,
+                    logs:PutRetentionPolicy,
+                    logs:DeleteRetentionPolicy,
+                    logs:DescribeLogGroups,
+                    logs:TagResource,
+                    logs:UntagResource,
+                    logs:ListTagsForResource,
+                  ]
+                # Both forms: the legacy log-group APIs authorize against `<name>:*`, the tagging APIs against the
+                # bare `<name>`, which CloudFormation calls on every log-group update (wxyc-canary learned this).
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/catalog-explorer*:*
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/catalog-explorer*
+              - Sid: ExecRoleLifecycle
+                # SAM's generated execution role for CatalogExplorerFunction in stack catalog-explorer, and nothing
+                # else. An explicit list, so no iam:UpdateAssumeRolePolicy.
+                Effect: Allow
+                Action:
+                  [
+                    iam:CreateRole,
+                    iam:DeleteRole,
+                    iam:GetRole,
+                    iam:PassRole,
+                    iam:AttachRolePolicy,
+                    iam:DetachRolePolicy,
+                    iam:PutRolePolicy,
+                    iam:DeleteRolePolicy,
+                    iam:GetRolePolicy,
+                    iam:TagRole,
+                    iam:UntagRole,
+                    iam:ListRolePolicies,
+                    iam:ListAttachedRolePolicies,
+                    iam:ListRoleTags,
+                  ]
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/catalog-explorer-CatalogExplorerFunctionRole-*
+
+Outputs:
+  DeployRoleArn:
+    Description: Set as the AWS_DEPLOY_ROLE_ARN GitHub variable.
+    Value: !GetAtt DeployRole.Arn
+  RegionalDomainName:
+    Description: Target of the proxied Cloudflare CNAME for catalog.wxyc.org.
+    Value: !GetAtt CustomDomain.RegionalDomainName
+  CertificateArn:
+    Value: !Ref Certificate

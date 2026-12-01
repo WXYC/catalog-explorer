@@ -25,7 +25,16 @@ Cloudflare Access only protects traffic that comes through Cloudflare. The origi
 
 ## Deploy
 
-AWS Lambda behind an API Gateway HTTP API custom domain, in account `203767826763` (`us-east-1`), deployed by SAM from GitHub Actions over OIDC. The adapter, template, bootstrap stack and workflow land in the next PRs of the stack; the plan is WXYC/catalog-explorer#1. Runtime variables: `CF_ACCESS_TEAM_DOMAIN` (e.g. `<team>.cloudflareaccess.com`), `CF_ACCESS_AUD`, `QUERY_LOG_SALT` (random, 32+ bytes; rotating it breaks the link between old and new log hashes, which is fine), `POSTHOG_ERRORS_API_KEY`, `WXYC_ENVIRONMENT=production`.
+AWS Lambda behind an API Gateway HTTP API custom domain, in account `203767826763` (`us-east-1`), deployed by SAM. The plan is WXYC/catalog-explorer#1.
+
+- **`catalog_explorer.lambda_handler.handler`**: Mangum (`lifespan="off"`; Datasette 0.65 starts up on the first request) over the same `create_app()` object uvicorn serves. Built once per execution environment, and `flush_logs()` runs after every invocation, because a frozen environment would hold queued PostHog events.
+- **`scripts/build_bundle.sh`** assembles `build/`, which is `template.yaml`'s `CodeUri`: runtime requirements exported from `uv.lock` (SAM's python3.12 builder installs them), the package **copied, not installed**, `metadata.yaml`, and the fetched `library.db` + `library.version`. A failed fetch stops the deploy, so the live function keeps its bundle. `SKIP_FETCH=1` builds everything else for a quick check.
+- **`template.yaml`** (stack `catalog-explorer`): the function (python3.12, x86_64, 1024 MB, 10 s, reserved concurrency 20, since one page fetches ~7 static files in parallel), an HTTP API with `DisableExecuteApiEndpoint: true` and the catch-all `$default` route, an API mapping onto the existing `catalog.wxyc.org` domain with an empty key (Datasette links from `/`), a 14-day log group, and two alarms (`catalog-explorer-throttles`, `catalog-explorer-errors`; 1+ in 2 of 3 five-minute periods, missing data not breaching) emailing the `catalog-explorer-alerts` topic. The `Errors` alarm counts crashes and timeouts only; a 500 page is an ERROR log that reaches PostHog.
+- **Naming**: every named resource starts with `catalog-explorer`, the prefix the deploy role is scoped to, and the function has no explicit role, so SAM names it `catalog-explorer-CatalogExplorerFunctionRole-*`, the only role name the deploy role may manage. `tests/unit/test_template.py` pins both.
+- **`samconfig.toml`** uses the existing SAM managed bucket, never `resolve_s3` (the scoped role cannot touch the `aws-sam-cli-managed-default` stack).
+- The certificate, custom domain and deploy role are the bootstrap stack and the deploy workflow; they land in the next PRs.
+
+Parameters (from GitHub variables and secrets in the deploy workflow): `CfAccessTeamDomain` (`<team>.cloudflareaccess.com`), `CfAccessAud`, `QueryLogSalt` (NoEcho, 32+ characters; rotating it breaks the link between old and new log hashes, which is fine), `PostHogErrorsApiKey` (NoEcho; empty disables reporting), `AlertEmail` (AWS emails it a confirmation link once, and the alarms stay silent until it is clicked).
 
 ## Cloudflare Access setup
 
@@ -45,6 +54,7 @@ uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 uv run --no-sync mypy
 uv run --no-sync pytest -m "not external_api" -q
+SKIP_FETCH=1 scripts/build_bundle.sh   # bundle shape without the 30 MB fetch
 ```
 
 These match `.github/workflows/ci.yml`. `-m external_api` downloads the real asset (~30 MB).

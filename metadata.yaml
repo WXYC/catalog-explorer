@@ -1,0 +1,68 @@
+title: WXYC Catalog Explorer
+description_html: |-
+  <p>Read-only SQL over the WXYC library catalog. The data is the public <code>library.db</code> that the daily library sync builds from Backend-Service's catalog export, refreshed here within a few hours of each sync. It holds catalog data only: no accounts, no flowsheet, no DJ activity.</p>
+  <p>Queries stop after 3 seconds and return at most 2,000 rows. Use <code>LIMIT</code> and the full-text index (<code>library_fts</code>) for big searches.</p>
+source: library.db, published by WXYC/discogs-etl's daily library sync
+source_url: https://github.com/WXYC/library-metadata-lookup/releases/tag/streaming-data-v1
+about: catalog-explorer
+about_url: https://github.com/WXYC/catalog-explorer
+databases:
+  library:
+    tables:
+      library:
+        description: One row per release in the WXYC library, as filed on the shelves.
+        columns:
+          id: Library release id. Joins to compilation_track_artist.library_release_id and streaming_links.library_id.
+          artist: Artist as filed. Compilations file under "Various Artists" (with a genre and bin letter suffix in some genres).
+          title: Release title.
+          genre: Library genre (the shelf section), e.g. Rock, Jazz, Hiphop, OCS, Electronic.
+          format: Physical or digital format.
+          label: Empty in the current export (label data lives with rotation records, not the library).
+          call_letters: Artist call letters on the spine.
+          artist_call_number: Artist number within the call letters.
+          release_call_number: Release number within the artist.
+          release_call_letters: Volume letter for multi-volume releases.
+          artist_comp_letter: Bin letter for compilations and soundtracks.
+          alternate_artist_name: Another name the artist is filed or known under.
+          album_artist: Album-level artist credit, where it differs from the filing artist.
+          cross_reference_names: Other artists cross-referenced to this release.
+      compilation_track_artist:
+        description: Track-level artist credits on compilations (Various Artists releases).
+        columns:
+          library_release_id: The compilation's library.id.
+          artist_name: The artist credited on the track.
+          track_title: The track title.
+      streaming_links:
+        description: Streaming-service links matched to library releases. A few rows point at releases no longer in the library.
+        columns:
+          library_id: The release's library.id.
+    queries:
+      releases_by_artist:
+        title: Releases by an artist
+        description: Releases filed under the artist you enter, or listing them as an alternate name or cross-reference.
+        sql: |-
+          select id, artist, title, genre, format, call_letters, artist_call_number, release_call_number
+          from library
+          where artist like :artist
+             or alternate_artist_name like :artist
+             or cross_reference_names like '%' || :artist || '%'
+          order by genre, artist, release_call_number
+      compilation_appearances:
+        title: Compilation appearances for an artist
+        description: Compilations in the library with a track credited to the artist you enter.
+        sql: |-
+          select l.id, l.artist as filed_under, l.title as compilation, c.track_title
+          from compilation_track_artist c
+          join library l on l.id = c.library_release_id
+          where c.artist_name like :artist
+          order by l.title
+      releases_without_streaming_links:
+        title: Releases with no streaming link
+        description: Releases in a genre that have no matched link on any streaming service.
+        sql: |-
+          select l.id, l.artist, l.title, l.label
+          from library l
+          left join streaming_links s on s.library_id = l.id
+          where l.genre = :genre and s.library_id is null
+          order by l.artist, l.title
+          limit 500

@@ -1,0 +1,16 @@
+version = 0.1
+
+[default.build.parameters]
+template = "template.yaml"
+
+[default.deploy.parameters]
+stack_name = "catalog-explorer"
+region = "us-east-1"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = false
+fail_on_empty_changeset = false
+# The existing SAM managed bucket, never resolve_s3: resolve_s3 reconciles the aws-sam-cli-managed-default stack,
+# which the least-privilege deploy role (scoped to stack/catalog-explorer/*) may not touch. The deploy workflow can
+# override it with the SAM_S3_BUCKET variable.
+s3_bucket = "aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi"
+s3_prefix = "catalog-explorer"

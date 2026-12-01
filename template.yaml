@@ -1,0 +1,151 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  catalog-explorer: read-only Datasette over the public WXYC library.db, served by Lambda behind an API Gateway
+  HTTP API at catalog.wxyc.org, with Cloudflare Access in front and an in-app origin check.
+
+  The ACM certificate, the catalog.wxyc.org custom domain and the CI deploy role live in the bootstrap stack
+  (bootstrap/deploy-role.yaml), so this stack only maps the API onto the existing domain. Every named resource
+  starts with catalog-explorer, the prefix the deploy role is scoped to.
+
+Parameters:
+  CfAccessTeamDomain:
+    Type: String
+    AllowedPattern: '^[a-z0-9-]+\.cloudflareaccess\.com$'
+    Description: Cloudflare Zero Trust team domain, e.g. <team>.cloudflareaccess.com (GitHub variable).
+  CfAccessAud:
+    Type: String
+    MinLength: 1
+    Description: AUD tag of the catalog.wxyc.org Access application (GitHub variable).
+  QueryLogSalt:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Key for the HMAC that replaces DJs' emails in request logs (GitHub secret).
+  PostHogErrorsApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: PostHog Services project key for error reporting (GitHub secret). Empty disables reporting.
+  AlertEmail:
+    Type: String
+    AllowedPattern: '^[^@\s]+@[^@\s]+$'
+    Description: Address the alarms notify (GitHub variable). AWS emails it a confirmation link once.
+
+Resources:
+  CatalogExplorerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: catalog-explorer
+      Description: Datasette over the public WXYC library.db, behind the Cloudflare Access origin check.
+      CodeUri: build/
+      Handler: catalog_explorer.lambda_handler.handler
+      Runtime: python3.12
+      Architectures:
+        - x86_64
+      MemorySize: 1024
+      Timeout: 10
+      # One Datasette page fetches ~7 static files in parallel over HTTP/2, and each is its own invocation, so a
+      # lower cap would throttle a single DJ's page load. This caps cost and abuse, not the error budget.
+      ReservedConcurrentExecutions: 20
+      LoggingConfig:
+        LogGroup: !Ref LogGroup
+      Environment:
+        Variables:
+          CF_ACCESS_TEAM_DOMAIN: !Ref CfAccessTeamDomain
+          CF_ACCESS_AUD: !Ref CfAccessAud
+          QUERY_LOG_SALT: !Ref QueryLogSalt
+          POSTHOG_ERRORS_API_KEY: !Ref PostHogErrorsApiKey
+          WXYC_ENVIRONMENT: production
+      Events:
+        Http:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Description: catalog-explorer; reachable only through the catalog.wxyc.org custom domain.
+      # The execute-api URL would bypass Cloudflare. The origin check refuses it anyway; disabling it removes the path.
+      DisableExecuteApiEndpoint: true
+
+  ApiMapping:
+    Type: AWS::ApiGatewayV2::ApiMapping
+    Properties:
+      DomainName: catalog.wxyc.org
+      ApiId: !Ref HttpApi
+      Stage: !Ref HttpApiApiGatewayDefaultStage
+      # No ApiMappingKey: the API is served at the root, because Datasette builds absolute links from /.
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/catalog-explorer
+      RetentionInDays: 14
+
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: catalog-explorer-alerts
+
+  AlertSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Both alarms: at least one in 2 of 3 five-minute periods, so a single burst does not page. An idle function
+  # publishes no data points, so missing data is not breaching (as every wxyc-canary alarm sets).
+  ThrottlesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: catalog-explorer-throttles
+      AlarmDescription: catalog-explorer is hitting its reserved concurrency; DJs are seeing 503s.
+      Namespace: AWS/Lambda
+      MetricName: Throttles
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CatalogExplorerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: catalog-explorer-errors
+      AlarmDescription: >
+        catalog-explorer invocations are crashing or timing out. Server errors the app answers with a 500 page are
+        not counted here; they are logged as ERROR and reported to PostHog.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CatalogExplorerFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+Outputs:
+  FunctionName:
+    Value: !Ref CatalogExplorerFunction
+  HttpApiId:
+    Value: !Ref HttpApi

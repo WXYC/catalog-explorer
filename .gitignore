@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Environment
+.env
+.env.*
+
+# Model weights and audio fixtures fetched at run time
+weights/
+*.wav
+*.flac
+*.mp3
+!tests/fixtures/**/*.wav
+!tests/fixtures/**/*.flac
+!tests/fixtures/**/*.mp3
+
+# macOS
+.DS_Store

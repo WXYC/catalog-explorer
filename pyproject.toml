@@ -9,6 +9,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "WXYC Engineering" }]
 dependencies = [
     "datasette==0.65.6",
+    "mangum>=0.19",
     "pyjwt[crypto]>=2.10",
     "pyyaml>=6.0",
     "wxyc-etl[posthog]>=0.11",

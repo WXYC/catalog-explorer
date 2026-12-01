@@ -33,3 +33,7 @@ weights/
 
 # macOS
 .DS_Store
+
+# Local fetch output
+library.db
+library.version

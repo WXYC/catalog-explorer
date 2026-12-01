@@ -111,8 +111,6 @@ class AccessGate:
         self._verifier = verifier if config is not None else None
         self._config = config
         self._healthz_body = json.dumps({"ok": True, "library_version": library_version}).encode()
-        if self._verifier is None:
-            log.error("Cloudflare Access config is incomplete; refusing every request except GET /healthz")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":

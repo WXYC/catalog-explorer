@@ -22,6 +22,7 @@ def datasette(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Datas
     monkeypatch.setenv("QUERY_LOG_SALT", SALT.decode())
     monkeypatch.setenv("LIBRARY_VERSION_FILE", str(tmp_path / "library.version"))
     monkeypatch.setattr(plugin, "make_verifier", lambda config: AccessVerifier(config, jwks_client=StubJWKClient()))
+    plugin.gate_settings.cache_clear()
     yield Datasette(immutables=[str(db)], settings={"sql_time_limit_ms": 3000})
 
 

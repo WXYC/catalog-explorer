@@ -7,6 +7,7 @@ reports ERROR records to the PostHog Services project under the org error-tracki
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 from collections.abc import Callable
@@ -46,13 +47,26 @@ def _init_logging() -> None:
     init_logger(repo=SERVICE, tool=f"{SERVICE} serve", service=SERVICE, posthog_daily_ceiling=POSTHOG_DAILY_CEILING)
 
 
-@hookimpl
-def asgi_wrapper(datasette: Any) -> Callable[[ASGIApp], ASGIApp]:
-    """Wrap every Datasette route, including static assets and ``/-/`` pages, in :class:`AccessGate`."""
+@functools.cache
+def gate_settings() -> tuple[AccessConfig | None, AccessVerifier | None, str]:
+    """Set up logging and read the gate's config once per process.
+
+    Datasette calls ``asgi_wrapper`` more than once per boot; without this, each call re-initialized logging under a
+    new run id and reported the same startup error to PostHog again.
+    """
     _init_logging()
     config = AccessConfig.from_env(os.environ)
     verifier = make_verifier(config) if config else None
+    if verifier is None:
+        log.error("Cloudflare Access config is incomplete; refusing every request except GET /healthz")
     version = read_library_version(Path(os.environ.get("LIBRARY_VERSION_FILE", "/app/library.version")))
+    return config, verifier, version
+
+
+@hookimpl
+def asgi_wrapper(datasette: Any) -> Callable[[ASGIApp], ASGIApp]:
+    """Wrap every Datasette route, including static assets and ``/-/`` pages, in :class:`AccessGate`."""
+    config, verifier, version = gate_settings()
 
     def wrap(app: ASGIApp) -> ASGIApp:
         return AccessGate(app, verifier=verifier, config=config, library_version=version)

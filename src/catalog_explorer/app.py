@@ -1,0 +1,163 @@
+"""The catalog-explorer ASGI app: Datasette over the read-only catalog, wrapped once in the Cloudflare Access gate.
+
+This one object is what every host serves: ``uvicorn catalog_explorer.app:app`` locally, and the Lambda handler on AWS.
+There is deliberately no Datasette plugin entry point. Datasette loads every installed entry point, and with an editable
+install that would wrap the app in a second gate; wrapping ``ds.app()`` here keeps exactly one.
+
+Logging uses ``wxyc-etl``'s ``init_logger``: JSON logs and, when ``POSTHOG_ERRORS_API_KEY`` is set, ERROR records
+reported to the PostHog Services project under the org error-tracking contract (WXYC/wiki
+``patterns/error-tracking.md``) as service ``catalog-explorer``, with the scheduled-run shape (a fixed number of events
+per execution environment).
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from datasette.app import Datasette
+
+from catalog_explorer.access import AccessConfig, AccessGate, AccessVerifier, ASGIApp, Receive, Scope, Send
+
+log = logging.getLogger(__name__)
+
+SERVICE = "catalog-explorer"
+POSTHOG_RUN_CEILING = 2
+"""ERROR events reported per execution environment: this service's row in the error-tracking budget table."""
+
+SETTINGS: dict[str, Any] = {
+    "sql_time_limit_ms": 3000,
+    "max_returned_rows": 2000,
+    "default_page_size": 100,
+    "allow_facet": True,
+    "allow_download": False,
+    "allow_csv_stream": False,
+}
+"""Datasette settings that cap what one request can cost. Downloading the whole database and streaming every row as CSV
+are off because a Lambda response is capped at 6 MB; the published ``library.db`` asset is the way to get all of it."""
+
+INCOMPLETE_CONFIG = "Cloudflare Access config is incomplete; refusing every request except GET /healthz"
+
+
+def resolve_root() -> Path:
+    """The directory holding ``library.db``, ``library.version`` and ``metadata.yaml``.
+
+    ``CATALOG_EXPLORER_ROOT`` wins, then the Lambda bundle root ``LAMBDA_TASK_ROOT``, then the working directory.
+    """
+    for name in ("CATALOG_EXPLORER_ROOT", "LAMBDA_TASK_ROOT"):
+        if value := os.environ.get(name):
+            return Path(value)
+    return Path.cwd()
+
+
+def make_verifier(config: AccessConfig) -> AccessVerifier:
+    """Build the verifier for ``config``; a seam so tests can substitute a stub key set."""
+    return AccessVerifier(config)
+
+
+def read_library_version(path: Path) -> str:
+    """The served ``library.db`` asset's ``updated_at``, written at build time; ``unknown`` if absent."""
+    try:
+        return path.read_text().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
+def drop_runtime_log_handlers() -> None:
+    """On Lambda, remove the handler the runtime puts on the root logger, so ``init_logger``'s JSON handler is the only
+    one and each line reaches CloudWatch once."""
+    if os.environ.get("LAMBDA_TASK_ROOT"):
+        root = logging.getLogger()
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+
+
+_guard: Any = None
+"""The ``LoggerGuard`` from ``init_logger``, kept so the Lambda handler can flush queued PostHog events."""
+
+
+def _init_logging() -> None:
+    global _guard
+    drop_runtime_log_handlers()
+    try:
+        from wxyc_etl.logger import init_logger
+    except ImportError:  # pragma: no cover - wxyc-etl is a declared dependency
+        logging.basicConfig(level=logging.INFO)
+        return
+    _guard = init_logger(
+        repo=SERVICE, tool=f"{SERVICE} serve", service=SERVICE, posthog_run_ceiling=POSTHOG_RUN_CEILING
+    )
+
+
+def flush_logs() -> None:
+    """Send any queued PostHog events now; a no-op when nothing is queued or logging was never set up."""
+    if _guard is not None:
+        _guard.flush()
+
+
+@functools.cache
+def gate_settings() -> tuple[AccessConfig | None, AccessVerifier | None, str]:
+    """Set up logging and read the gate's config once per process, however many times the app is built."""
+    _init_logging()
+    config = AccessConfig.from_env(os.environ)
+    verifier = make_verifier(config) if config else None
+    if verifier is None:
+        log.error(INCOMPLETE_CONFIG)
+    version = read_library_version(resolve_root() / "library.version")
+    return config, verifier, version
+
+
+class ServerErrorLogger:
+    """Log every 5xx response and unhandled exception as an ERROR, with the path but never the query string.
+
+    Datasette turns an unhandled exception into a 500 page and prints the traceback without a log record, so without
+    this layer no server error would reach PostHog.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+        where = f"{scope.get('method', '?')} {scope.get('path', '?')}"
+
+        async def watching_send(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start" and int(message.get("status", 200)) >= 500:
+                log.error("server error %s on %s", message["status"], where)
+            await send(message)
+
+        try:
+            await self._app(scope, receive, watching_send)
+        except Exception:
+            log.exception("unhandled exception on %s", where)
+            raise
+
+
+def build_datasette(root: Path) -> Datasette:
+    """Datasette over ``root/library.db``, immutable, with ``root/metadata.yaml`` and :data:`SETTINGS`."""
+    metadata_path = root / "metadata.yaml"
+    metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.exists() else {}
+    return Datasette(immutables=[str(root / "library.db")], metadata=metadata or {}, settings=SETTINGS)
+
+
+def create_app() -> ASGIApp:
+    """The served app: Datasette, then the Access gate, then the server-error logger outermost."""
+    config, verifier, version = gate_settings()
+    ds = build_datasette(resolve_root())
+    gated = AccessGate(ds.app(), verifier=verifier, config=config, library_version=version)
+    return ServerErrorLogger(gated)
+
+
+def __getattr__(name: str) -> Any:
+    """``catalog_explorer.app:app`` builds the app on first access, so importing this module has no side effects."""
+    if name == "app":
+        value = create_app()
+        globals()["app"] = value
+        return value
+    raise AttributeError(name)

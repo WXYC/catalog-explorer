@@ -1,0 +1,163 @@
+"""The assembled app: read-only settings, exactly one Access gate, one-time setup, and errors that reach logging."""
+
+import logging
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from support_cf_access import AUD, SALT, TEAM, StubJWKClient, make_token
+from tests_fixtures import make_library_db
+
+from catalog_explorer import app as app_module
+from catalog_explorer.access import AccessGate, AccessVerifier
+
+AUTH = {"Cf-Access-Jwt-Assertion": make_token()}
+INCOMPLETE = "Cloudflare Access config is incomplete; refusing every request except GET /healthz"
+
+
+@pytest.fixture
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    make_library_db(tmp_path / "library.db", rows=3)
+    (tmp_path / "library.version").write_text("2026-12-01T01:35:50Z\n")
+    (tmp_path / "metadata.yaml").write_text("title: test\n")
+    monkeypatch.setenv("CATALOG_EXPLORER_ROOT", str(tmp_path))
+    monkeypatch.delenv("LAMBDA_TASK_ROOT", raising=False)
+    monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", TEAM)
+    monkeypatch.setenv("CF_ACCESS_AUD", AUD)
+    monkeypatch.setenv("QUERY_LOG_SALT", SALT.decode())
+    monkeypatch.setattr(app_module, "_init_logging", lambda: None)
+    monkeypatch.setattr(app_module, "make_verifier", lambda config: AccessVerifier(config, jwks_client=StubJWKClient()))
+    app_module.gate_settings.cache_clear()
+    yield tmp_path
+    app_module.gate_settings.cache_clear()
+
+
+def client(asgi: Any) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="https://catalog.wxyc.org")
+
+
+def test_settings_keep_responses_small_and_queries_cheap() -> None:
+    assert app_module.SETTINGS["sql_time_limit_ms"] == 3000
+    assert app_module.SETTINGS["max_returned_rows"] == 2000
+    assert app_module.SETTINGS["allow_download"] is False
+    assert app_module.SETTINGS["allow_csv_stream"] is False
+
+
+def test_catalog_is_attached_immutable(root: Path) -> None:
+    ds = app_module.build_datasette(root)
+    assert ds.databases["library"].is_mutable is False
+
+
+def count_gates(asgi: Any) -> int:
+    """Walk the wrapper chain the app builds and count AccessGate layers."""
+    gates, node, seen = 0, asgi, 0
+    while node is not None and seen < 20:
+        if isinstance(node, AccessGate):
+            gates += 1
+        node = getattr(node, "_app", None)
+        seen += 1
+    return gates
+
+
+def test_the_app_is_gated_exactly_once(root: Path) -> None:
+    assert count_gates(app_module.create_app()) == 1
+
+
+async def test_no_catalog_explorer_plugin_is_loaded(root: Path) -> None:
+    async with client(app_module.create_app()) as c:
+        response = await c.get("/-/plugins.json", headers=AUTH)
+    assert response.status_code == 200
+    assert all("catalog" not in plugin["name"] for plugin in response.json())
+
+
+async def test_healthz_reports_the_bundled_version(root: Path) -> None:
+    async with client(app_module.create_app()) as c:
+        response = await c.get("/healthz")
+    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z"}
+
+
+def test_root_prefers_explicit_override_then_lambda_task_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("CATALOG_EXPLORER_ROOT", raising=False)
+    monkeypatch.setenv("LAMBDA_TASK_ROOT", str(tmp_path))
+    assert app_module.resolve_root() == tmp_path
+    monkeypatch.setenv("CATALOG_EXPLORER_ROOT", "/elsewhere")
+    assert app_module.resolve_root() == Path("/elsewhere")
+
+
+def test_setup_happens_once_however_often_the_app_is_built(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = {"logging": 0}
+    monkeypatch.setattr(app_module, "_init_logging", lambda: calls.__setitem__("logging", calls["logging"] + 1))
+    app_module.gate_settings.cache_clear()
+    app_module.create_app()
+    app_module.create_app()
+    assert calls == {"logging": 1}
+
+
+def test_incomplete_config_is_reported_once(
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("CF_ACCESS_AUD")
+    app_module.gate_settings.cache_clear()
+    with caplog.at_level(logging.ERROR):
+        app_module.create_app()
+        app_module.create_app()
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [INCOMPLETE]
+
+
+async def test_a_server_error_is_logged_once_without_the_query_string(
+    root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def failing(scope: Any, receive: Any, send: Any) -> None:
+        await send({"type": "http.response.start", "status": 500, "headers": []})
+        await send({"type": "http.response.body", "body": b"boom"})
+
+    wrapped = app_module.ServerErrorLogger(failing)
+    with caplog.at_level(logging.ERROR, logger="catalog_explorer.app"):
+        async with client(wrapped) as c:
+            response = await c.get("/library.json?sql=select+secret")
+    assert response.status_code == 500
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["server error 500 on GET /library.json"]
+
+
+async def test_an_exception_from_the_app_is_logged_and_still_raised(caplog: pytest.LogCaptureFixture) -> None:
+    async def raising(scope: Any, receive: Any, send: Any) -> None:
+        raise RuntimeError("boom")
+
+    async def receive() -> Any:
+        return {}
+
+    async def send(message: Any) -> None:
+        return None
+
+    wrapped = app_module.ServerErrorLogger(raising)
+    with caplog.at_level(logging.ERROR, logger="catalog_explorer.app"), pytest.raises(RuntimeError):
+        await wrapped({"type": "http", "method": "GET", "path": "/library"}, receive, send)
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors == ["unhandled exception on GET /library"]
+
+
+async def test_a_bad_query_is_the_djs_error_not_ours(root: Path, caplog: pytest.LogCaptureFixture) -> None:
+    async with client(app_module.create_app()) as c:
+        with caplog.at_level(logging.ERROR, logger="catalog_explorer.app"):
+            response = await c.get("/library.json", params={"sql": "select * from no_such_table"}, headers=AUTH)
+    assert response.status_code == 400
+    assert not [r for r in caplog.records if r.levelno == logging.ERROR]
+
+
+def test_on_lambda_the_runtime_root_handler_is_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    root_logger = logging.getLogger()
+    saved = root_logger.handlers[:]
+    try:
+        root_logger.handlers = [logging.StreamHandler(), logging.StreamHandler()]
+        monkeypatch.setenv("LAMBDA_TASK_ROOT", "/var/task")
+        app_module.drop_runtime_log_handlers()
+        assert root_logger.handlers == []
+        monkeypatch.delenv("LAMBDA_TASK_ROOT")
+        root_logger.handlers = [logging.StreamHandler()]
+        app_module.drop_runtime_log_handlers()
+        assert len(root_logger.handlers) == 1
+    finally:
+        root_logger.handlers = saved

@@ -1,11 +1,11 @@
-"""Download the public ``library.db`` release asset at image build time and refuse anything short of a whole catalog.
+"""Download the public ``library.db`` release asset at deploy time and refuse anything short of a whole catalog.
 
 discogs-etl's daily library sync builds ``library.db`` from Backend-Service's catalog export and publishes it as the
 ``library.db`` asset on the public ``streaming-data-v1`` release of ``WXYC/library-metadata-lookup``. This module runs
-in the Dockerfile, so the file is baked into the image: a crash restart reuses the last good file, and a failed fetch
-fails the build while Railway keeps serving the previous deployment.
+before the deploy bundle is built, so the file ships inside the deployed artifact: a failed or short fetch fails the
+deploy while the previous deployment keeps serving.
 
-Run as ``python -m catalog_explorer.fetch --dest-dir /app``. Exit status 0 means ``library.db`` and
+Run as ``python -m catalog_explorer.fetch --dest-dir <dir>``. Exit status 0 means ``library.db`` and
 ``library.version`` (the asset's ``updated_at``) were written; 1 means nothing was written.
 """
 

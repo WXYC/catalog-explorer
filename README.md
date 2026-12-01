@@ -15,7 +15,7 @@ One SQLite database, `library`, which is the public `library.db` that [WXYC/disc
 
 It holds catalog data only. There are no accounts, emails, flowsheet entries or other DJ activity, because none of that is in the source file. `/healthz` reports the version it is serving.
 
-Queries are read-only, stop after 3 seconds, and return at most 2,000 rows.
+Queries are read-only, stop after 3 seconds, and return at most 2,000 rows. Downloading the whole database and streaming a whole table as CSV are off; to get everything, download the `library.db` asset from the release above.
 
 ## Getting access
 
@@ -23,13 +23,19 @@ Ask the station's tech lead to add your email to the Cloudflare Access allowlist
 
 ## Privacy
 
-Request logs record a keyed hash of your email, never the email itself, alongside the page or SQL you requested. Railway keeps logs for its standard retention period.
+Request logs record a keyed hash of your email, never the email itself, alongside the page or SQL you requested.
 
 ## Development
 
 ```sh
 uv sync --extra dev
 uv run --no-sync pytest -m "not external_api" -q
+
+# Serve locally: fetch the catalog, then run the same app object the deploy serves
+uv run --no-sync python -m catalog_explorer.fetch --dest-dir .
+uv run --no-sync uvicorn catalog_explorer.app:app --port 8001
 ```
+
+Without the three Access variables set (see CLAUDE.md), the local server refuses every page but `/healthz`, as production would.
 
 See [CLAUDE.md](CLAUDE.md) for the architecture, the deploy and the Cloudflare Access setup.

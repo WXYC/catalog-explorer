@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import ssl
 import sys
 import tempfile
 import time
@@ -75,13 +76,20 @@ class AssetUnavailableError(Exception):
     """The release has no ``library.db`` asset right now, or it changed during the download. Worth retrying."""
 
 
-RETRYABLE = (OSError, http.client.HTTPException, AssetUnavailableError)
-"""Failures that a later attempt can fix: network errors (``URLError``, ``TimeoutError`` and ``ConnectionError`` are all
-``OSError``), a body cut short (``IncompleteRead``), and an asset that is mid-replacement. A catalog that downloads
-whole but fails validation is not retried: the same asset would fail the same way."""
+RETRYABLE = (
+    urllib.error.URLError,
+    TimeoutError,
+    ConnectionError,
+    ssl.SSLError,
+    http.client.HTTPException,
+    AssetUnavailableError,
+)
+"""Failures that a later attempt can fix: network errors, a body cut short (``IncompleteRead``), and an asset that is
+mid-replacement. Local failures (a full disk, an unwritable ``dest_dir``) and a catalog that downloads whole but fails
+validation are not retried, because the next attempt would fail the same way."""
 
 
-def fetch_asset_version(api_url: str = RELEASE_API_URL, *, opener: Opener | None = None) -> str:
+def fetch_asset_version(opener: Opener) -> str:
     """Return the ``updated_at`` of the release's ``library.db`` asset, the version the explorer serves.
 
     Sends ``GITHUB_TOKEN`` when it is set, because anonymous API calls share a 60-an-hour limit per IP, and CI runners
@@ -90,8 +98,8 @@ def fetch_asset_version(api_url: str = RELEASE_API_URL, *, opener: Opener | None
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.environ.get("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(api_url, headers=headers)
-    with (opener or _default_opener)(request, timeout=30) as response:
+    request = urllib.request.Request(RELEASE_API_URL, headers=headers)
+    with opener(request, timeout=30) as response:
         release: dict[str, Any] = json.load(response)
     for asset in release.get("assets", []):
         if asset.get("name") == ASSET_NAME:
@@ -101,12 +109,12 @@ def fetch_asset_version(api_url: str = RELEASE_API_URL, *, opener: Opener | None
 
 def _attempt(dest_dir: Path, *, min_rows: int, opener: Opener) -> tuple[str, int]:
     """One fetch: read the version, download, confirm the version did not change, validate, then install both files."""
-    version = fetch_asset_version(opener=opener)
+    version = fetch_asset_version(opener)
     with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
         staged_db = Path(tmp) / ASSET_NAME
         with opener(LIBRARY_DB_URL, timeout=120) as response, staged_db.open("wb") as out:
             shutil.copyfileobj(response, out)
-        after = fetch_asset_version(opener=opener)
+        after = fetch_asset_version(opener)
         if after != version:
             raise AssetUnavailableError(f"{ASSET_NAME} was replaced during the download ({version} -> {after})")
         rows = validate_library_db(staged_db, min_rows=min_rows)
@@ -138,6 +146,8 @@ def fetch_catalog(
     for attempt in range(1, attempts + 1):
         try:
             version, rows = _attempt(dest_dir, min_rows=min_rows, opener=open_url)
+            log.info("installed library.db version %s with %d library rows", version, rows)
+            return version
         except RETRYABLE as exc:
             if attempt == attempts:
                 log.error("library.db fetch failed after %d attempts: %s", attempts, exc)
@@ -145,10 +155,7 @@ def fetch_catalog(
             delay = backoff_seconds * attempt
             log.warning("library.db fetch failed (attempt %d/%d): %s; retrying in %ss", attempt, attempts, exc, delay)
             wait(delay)
-            continue
-        log.info("installed library.db version %s with %d library rows", version, rows)
-        return version
-    raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+    raise ValueError(f"attempts must be at least 1, got {attempts}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -160,7 +167,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     try:
         fetch_catalog(args.dest_dir, min_rows=args.min_rows)
-    except (LibraryDbInvalidError, *RETRYABLE) as exc:
+    except (LibraryDbInvalidError, OSError, *RETRYABLE) as exc:
         log.error("library.db fetch failed: %s", exc)
         return 1
     return 0

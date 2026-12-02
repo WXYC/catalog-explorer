@@ -42,8 +42,6 @@ are off because a Lambda response is capped at 6 MB; the published ``library.db`
 The row cap does not bound bytes: a query that aggregates the catalog into one huge value can still exceed 6 MB, and
 Lambda then answers 502. That costs the DJ who asked, nobody else, so it is accepted rather than guarded."""
 
-INCOMPLETE_CONFIG = "Cloudflare Access config is incomplete; refusing every request except GET /healthz"
-
 
 def resolve_root() -> Path:
     """The directory holding ``library.db``, ``library.version`` and ``metadata.yaml``.
@@ -102,22 +100,18 @@ def flush_logs() -> None:
 
 
 @functools.cache
-def gate_settings() -> tuple[AccessConfig | None, AccessVerifier | None, str]:
-    """Set up logging and read the gate's config once per process, however many times the app is built."""
+def gate_settings() -> tuple[AccessVerifier | None, str]:
+    """Set up logging and build the gate's verifier once per process, however many times the app is built."""
     _init_logging()
     config = AccessConfig.from_env(os.environ)
     verifier = make_verifier(config) if config else None
     if verifier is None:
-        log.error(INCOMPLETE_CONFIG)
-    version = read_library_version(resolve_root() / "library.version")
-    return config, verifier, version
+        log.error("Cloudflare Access config is incomplete; refusing every request except GET /healthz")
+    return verifier, read_library_version(resolve_root() / "library.version")
 
 
 class ServerErrorLogger:
-    """Log every 5xx response but 503, and every unhandled exception, as ERROR, with the path but not the query string.
-
-    503 is skipped because it is the gate's own answer to an unreachable certs endpoint, which the gate has already
-    logged; logging it twice would spend both of the environment's PostHog events on one incident.
+    """Log every 5xx response and unhandled exception from Datasette as ERROR, with the path but not the query string.
 
     Datasette turns an unhandled exception into a 500 page and prints the traceback without a log record, so without
     this layer no server error would reach PostHog.
@@ -133,11 +127,7 @@ class ServerErrorLogger:
         where = f"{scope.get('method', '?')} {scope.get('path', '?')}"
 
         async def watching_send(message: dict[str, Any]) -> None:
-            if (
-                message.get("type") == "http.response.start"
-                and (status := int(message.get("status", 200))) >= 500
-                and status != 503
-            ):
+            if message.get("type") == "http.response.start" and (status := int(message.get("status", 200))) >= 500:
                 log.error("server error %s on %s", status, where)
             await send(message)
 
@@ -156,11 +146,13 @@ def build_datasette(root: Path) -> Datasette:
 
 
 def create_app() -> ASGIApp:
-    """The served app: Datasette, then the Access gate, then the server-error logger outermost."""
-    config, verifier, version = gate_settings()
+    """The served app: the Access gate outermost, then the server-error logger, then Datasette.
+
+    The logger wraps Datasette only. The gate logs its own refusals and 503s, so none of them is logged twice.
+    """
+    verifier, version = gate_settings()
     ds = build_datasette(resolve_root())
-    gated = AccessGate(ds.app(), verifier=verifier, config=config, library_version=version)
-    return ServerErrorLogger(gated)
+    return AccessGate(ServerErrorLogger(ds.app()), verifier=verifier, library_version=version)
 
 
 def __getattr__(name: str) -> Any:

@@ -1,0 +1,200 @@
+name: Deploy
+
+# Deploys catalog.wxyc.org (the `catalog-explorer` SAM stack) and keeps it serving the newest published library.db.
+#
+# discogs-etl's daily library sync replaces the `library.db` asset on the public `streaming-data-v1` release of
+# WXYC/library-metadata-lookup (cron `0 12 * * *`, which GitHub starts anywhere from about 13:00 to 17:30 PT). The
+# catalog ships inside the Lambda bundle, so a deploy is how new data arrives. Every 4 hours this compares the asset's
+# `updated_at` with the version /healthz reports and redeploys only when they differ; a push to main or a forced
+# dispatch always deploys. The deploy role and its trust are bootstrap/deploy-role.yaml.
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Deploy even if the served version already matches the published one
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # Mints the GitHub OIDC token that configure-aws-credentials exchanges for the deploy role.
+  id-token: write
+
+concurrency:
+  # A scheduled run and a push never deploy the stack at the same time.
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  SITE: https://catalog.wxyc.org
+  # Alarm when the published asset is older than this: the daily sync has stopped publishing.
+  MAX_ASSET_AGE_HOURS: 36
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the published library.db version
+        id: published
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh api repos/WXYC/library-metadata-lookup/releases/tags/streaming-data-v1 \
+            --jq '.assets[] | select(.name == "library.db") | .updated_at')
+          if [ -z "$version" ]; then
+            echo "::error::The streaming-data-v1 release has no library.db asset"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Published: $version"
+
+      - name: Read the served version
+        id: served
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+        run: |
+          # /healthz is exempt from the app's own gate, but Cloudflare Access still gates it at the edge,
+          # so the job authenticates with an Access service token.
+          served=$(curl -sf --max-time 20 \
+            -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+            -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+            "$SITE/healthz" | jq -r '.library_version // "unknown"') || served="unreachable"
+          echo "version=$served" >> "$GITHUB_OUTPUT"
+          echo "Served: $served"
+
+      - name: Decide whether to deploy
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          FORCE: ${{ inputs.force }}
+          PUBLISHED: ${{ steps.published.outputs.version }}
+          SERVED: ${{ steps.served.outputs.version }}
+        run: |
+          if [ "$EVENT" = "push" ] || [ "$FORCE" = "true" ] || [ "$PUBLISHED" != "$SERVED" ]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+            echo "Deploying ($EVENT; published=$PUBLISHED served=$SERVED force=$FORCE)"
+          else
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+            echo "Already serving $SERVED; nothing to do"
+          fi
+
+      # A pip-equipped python3.12 on PATH for SAM's PythonPipBuilder (setup-uv's python-version only sets UV_PYTHON).
+      - uses: actions/setup-python@v5
+        if: steps.decide.outputs.deploy == 'true'
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+        if: steps.decide.outputs.deploy == 'true'
+      - uses: aws-actions/setup-sam@v3
+        if: steps.decide.outputs.deploy == 'true'
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v6
+        if: steps.decide.outputs.deploy == 'true'
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Build the bundle
+        if: steps.decide.outputs.deploy == 'true'
+        run: |
+          uv sync --frozen
+          scripts/build_bundle.sh
+
+      - name: SAM build and deploy
+        if: steps.decide.outputs.deploy == 'true'
+        env:
+          SAM_S3_BUCKET: ${{ vars.SAM_S3_BUCKET || 'aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi' }}
+          CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
+          CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD }}
+          ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
+          QUERY_LOG_SALT: ${{ secrets.QUERY_LOG_SALT }}
+          POSTHOG_ERRORS_API_KEY: ${{ secrets.POSTHOG_ERRORS_API_KEY }}
+        run: |
+          for name in CF_ACCESS_TEAM_DOMAIN CF_ACCESS_AUD ALERT_EMAIL QUERY_LOG_SALT; do
+            if [ -z "${!name}" ]; then
+              echo "::error::$name is not set; see CLAUDE.md 'Deploy' for the GitHub variables and secrets"
+              exit 1
+            fi
+          done
+          overrides=(
+            "CfAccessTeamDomain=$CF_ACCESS_TEAM_DOMAIN"
+            "CfAccessAud=$CF_ACCESS_AUD"
+            "AlertEmail=$ALERT_EMAIL"
+            "QueryLogSalt=$QUERY_LOG_SALT"
+          )
+          # `sam deploy` rejects an empty shorthand value, so an unset key is omitted rather than passed empty.
+          # On an update, CloudFormation then keeps the previous value.
+          if [ -n "$POSTHOG_ERRORS_API_KEY" ]; then
+            overrides+=("PostHogErrorsApiKey=$POSTHOG_ERRORS_API_KEY")
+          fi
+          sam build
+          # Never --resolve-s3: it reconciles the aws-sam-cli-managed-default stack the deploy role may not touch.
+          sam deploy --no-confirm-changeset --no-fail-on-empty-changeset \
+            --s3-bucket "$SAM_S3_BUCKET" --parameter-overrides "${overrides[@]}"
+
+      - name: Wait for the new version to be served
+        if: steps.decide.outputs.deploy == 'true'
+        env:
+          CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          PUBLISHED: ${{ steps.published.outputs.version }}
+        run: |
+          # The asset can be replaced between reading its version and the bundle's fetch, so accept any version
+          # at least as new as the one read above (ISO-8601 UTC timestamps sort as strings).
+          deadline=$(( $(date +%s) + 300 ))
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            served=$(curl -sf --max-time 20 \
+              -H "CF-Access-Client-Id: $CF_ACCESS_CLIENT_ID" \
+              -H "CF-Access-Client-Secret: $CF_ACCESS_CLIENT_SECRET" \
+              "$SITE/healthz" | jq -r '.library_version // ""') || served=""
+            if [ -n "$served" ] && [ "$served" != "unknown" ] && ! [[ "$served" < "$PUBLISHED" ]]; then
+              echo "Serving $served"
+              exit 0
+            fi
+            echo "Still serving '${served:-unreachable}'; waiting for $PUBLISHED"
+            sleep 15
+          done
+          echo "::error::catalog.wxyc.org did not serve $PUBLISHED within 5 minutes of the deploy"
+          exit 1
+
+      - name: Check the published asset is fresh
+        env:
+          PUBLISHED: ${{ steps.published.outputs.version }}
+        run: |
+          age_hours=$(( ( $(date -u +%s) - $(date -u -d "$PUBLISHED" +%s) ) / 3600 ))
+          echo "Published asset is ${age_hours}h old"
+          if [ "$age_hours" -gt "$MAX_ASSET_AGE_HOURS" ]; then
+            echo "::error::library.db was last published ${age_hours}h ago (limit ${MAX_ASSET_AGE_HOURS}h). The daily library sync in WXYC/discogs-etl has stopped publishing, so the explorer is serving stale data."
+            exit 1
+          fi
+
+      # Copied from WXYC/discogs-etl sync-library.yml's "Notify Slack on failure" step.
+      - name: Notify Slack on failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_MONITORING_WEBHOOK }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          if [ -z "${SLACK_WEBHOOK_URL:-}" ]; then
+            echo "::error::SLACK_MONITORING_WEBHOOK is not set in repo secrets, so this failure posted no Slack alert. Failing this step so the run stays red."
+            exit 1
+          fi
+          curl -s -X POST "$SLACK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{\"text\":\":warning: *Catalog explorer deploy failed*\ncatalog.wxyc.org keeps serving its current version until this is fixed.\nRun: $RUN_URL\"}" \
+            || true

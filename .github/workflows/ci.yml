@@ -1,10 +1,10 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
+  # Pushes to main run these checks through deploy.yml, which calls this workflow before deploying.
   # No `branches:` filter on PRs, so stacked PRs (base != main) still get CI.
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read

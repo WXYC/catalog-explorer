@@ -45,6 +45,7 @@ def test_runtime_config_comes_from_parameters_and_secrets_are_noecho() -> None:
     assert env["QUERY_LOG_SALT"] == {"!Ref": "QueryLogSalt"}
     assert env["POSTHOG_ERRORS_API_KEY"] == {"!Ref": "PostHogErrorsApiKey"}
     assert env["WXYC_ENVIRONMENT"] == "production"
+    assert env["DEPLOYED_COMMIT"] == {"!Ref": "DeployedCommit"}
     params = TEMPLATE["Parameters"]
     assert params["QueryLogSalt"]["NoEcho"] is True
     assert params["PostHogErrorsApiKey"]["NoEcho"] is True
@@ -114,3 +115,9 @@ def test_every_named_resource_is_inside_the_deploy_roles_prefix() -> None:
     assert len(named) == 5
     for logical_id, name in named.items():
         assert name.removeprefix("/aws/lambda/").startswith("catalog-explorer"), logical_id
+
+
+def test_the_deployed_commit_is_a_full_sha_or_unknown() -> None:
+    param = TEMPLATE["Parameters"]["DeployedCommit"]
+    assert param["Default"] == "unknown"
+    assert param["AllowedPattern"] == "^([0-9a-f]{40}|unknown)$"

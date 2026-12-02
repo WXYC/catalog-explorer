@@ -1,5 +1,6 @@
 """The assembled app: read-only settings, exactly one Access gate, one-time setup, and errors that reach logging."""
 
+import json
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -176,3 +177,16 @@ async def test_an_unreachable_certs_endpoint_is_reported_once(
             response = await c.get("/library", headers=AUTH)
     assert response.status_code == 503
     assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+
+
+def test_precomputed_inspection_data_is_used_when_bundled(root: Path) -> None:
+    # The bundle ships `datasette inspect` output, so a cold start neither hashes the file nor counts its tables.
+    inspect = {"library": {"hash": "abc123", "size": 42, "file": "library.db", "tables": {"library": {"count": 64433}}}}
+    (root / "inspect-data.json").write_text(json.dumps(inspect))
+    ds = app_module.build_datasette(root)
+    assert ds.databases["library"].hash == "abc123"
+    assert ds.databases["library"].cached_table_counts == {"library": 64433}
+
+
+def test_without_inspection_data_datasette_computes_it(root: Path) -> None:
+    assert app_module.build_datasette(root).inspect_data is None

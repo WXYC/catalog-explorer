@@ -13,6 +13,7 @@ per execution environment).
 from __future__ import annotations
 
 import functools
+import json
 import logging
 import os
 from pathlib import Path
@@ -139,10 +140,17 @@ class ServerErrorLogger:
 
 
 def build_datasette(root: Path) -> Datasette:
-    """Datasette over ``root/library.db``, immutable, with ``root/metadata.yaml`` and :data:`SETTINGS`."""
+    """Datasette over ``root/library.db``, immutable, with ``root/metadata.yaml``, :data:`SETTINGS`, and
+    ``root/inspect-data.json`` when present."""
     metadata_path = root / "metadata.yaml"
     metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.exists() else {}
-    return Datasette(immutables=[str(root / "library.db")], metadata=metadata or {}, settings=SETTINGS)
+    # `datasette inspect` output, written into the Lambda bundle at build time: with it, Datasette reads the file's
+    # hash, size and table counts instead of hashing 30 MB and counting every table on each cold start.
+    inspect_path = root / "inspect-data.json"
+    inspect_data = json.loads(inspect_path.read_text()) if inspect_path.exists() else None
+    return Datasette(
+        immutables=[str(root / "library.db")], metadata=metadata or {}, settings=SETTINGS, inspect_data=inspect_data
+    )
 
 
 def create_app() -> ASGIApp:

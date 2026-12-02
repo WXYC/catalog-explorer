@@ -22,7 +22,10 @@ rm -rf build
 mkdir -p build
 
 log "exporting runtime requirements from uv.lock"
-uv export --frozen --no-emit-project --no-hashes --quiet > build/requirements.txt
+# Datasette pulls in pip and setuptools for its `datasette install` CLI; nothing on the runtime path imports them,
+# and dropping them trims ~10 MB from the Lambda bundle.
+uv export --frozen --no-emit-project --no-hashes --quiet \
+  | grep -viE '^(pip|setuptools)==' > build/requirements.txt
 if grep -qiE '^(pytest|mypy|ruff)==' build/requirements.txt; then
   log "dev dependencies leaked into build/requirements.txt"
   exit 1
@@ -41,6 +44,12 @@ else
   log "library.version: $(cat build/library.version)"
   log "precomputing Datasette's inspection data (hash, size, table counts)"
   uv run --no-sync datasette inspect build/library.db --inspect-file build/inspect-data.json
+  for required in library.db library.version inspect-data.json; do
+    if [[ ! -s "build/$required" ]]; then
+      log "missing or empty required catalog artifact: build/$required"
+      exit 1
+    fi
+  done
 fi
 
 log "done: $(du -sh build | cut -f1)"

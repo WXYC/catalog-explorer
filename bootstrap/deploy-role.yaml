@@ -44,12 +44,18 @@ Resources:
   # CNAME, shown by `aws acm describe-certificate`, is added in Cloudflare (DNS only, not proxied).
   Certificate:
     Type: AWS::CertificateManager::Certificate
+    # Retained: replacing it would need a new validation record in Cloudflare.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       DomainName: !Ref DomainName
       ValidationMethod: DNS
 
   CustomDomain:
     Type: AWS::ApiGatewayV2::DomainName
+    # Retained: a new domain gets a new RegionalDomainName, which breaks the Cloudflare CNAME until DNS is updated.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       DomainName: !Ref DomainName
       DomainNameConfigurations:
@@ -99,12 +105,17 @@ Resources:
                 Effect: Allow
                 Action: cloudformation:CreateChangeSet
                 Resource: !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
-              - Sid: SamBucket
+              - Sid: SamBucketObjects
+                # Only this stack's prefix (samconfig.toml s3_prefix). The bucket also holds other stacks' artifacts,
+                # and SAM skips uploading a key that already exists, so write access there could plant code that
+                # another stack's next deploy would run.
                 Effect: Allow
-                Action: [s3:PutObject, s3:GetObject, s3:ListBucket, s3:GetBucketLocation]
-                Resource:
-                  - !Sub arn:aws:s3:::${SamManagedBucket}
-                  - !Sub arn:aws:s3:::${SamManagedBucket}/*
+                Action: [s3:PutObject, s3:GetObject]
+                Resource: !Sub arn:aws:s3:::${SamManagedBucket}/catalog-explorer/*
+              - Sid: SamBucketList
+                Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !Sub arn:aws:s3:::${SamManagedBucket}
 
               # --- Stack resources ---
               - Sid: Lambda
@@ -113,7 +124,9 @@ Resources:
                 Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:catalog-explorer*
               - Sid: HttpApi
                 # An HTTP API's id is generated at creation, so there is no tighter ARN than /apis/*: this grant is
-                # account-wide over HTTP APIs. /tags/* is SAM tagging the API.
+                # account-wide over HTTP APIs. /tags/* is SAM tagging the API. Narrowing it with aws:ResourceTag
+                # conditions is possible but unverified for every call SAM makes; it is deliberately left for after
+                # the first deploy proves the unconditioned grant (see bootstrap/README.md).
                 Effect: Allow
                 Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
                 Resource:
@@ -161,21 +174,18 @@ Resources:
                 Resource:
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/catalog-explorer*:*
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/catalog-explorer*
+              # SAM's generated execution role for CatalogExplorerFunction in stack catalog-explorer, and nothing else.
+              # Escalation through this role is closed three ways: the only policy that can be attached to it is
+              # AWSLambdaBasicExecutionRole, no inline policy can be written (PutRolePolicy is not granted; the
+              # function declares no Policies, so SAM writes none), and it can be passed only to Lambda. Without the
+              # condition, the deploy role could attach AdministratorAccess here and run its own code as the function.
               - Sid: ExecRoleLifecycle
-                # SAM's generated execution role for CatalogExplorerFunction in stack catalog-explorer, and nothing
-                # else. An explicit list, so no iam:UpdateAssumeRolePolicy.
                 Effect: Allow
                 Action:
                   [
                     iam:CreateRole,
                     iam:DeleteRole,
                     iam:GetRole,
-                    iam:PassRole,
-                    iam:AttachRolePolicy,
-                    iam:DetachRolePolicy,
-                    iam:PutRolePolicy,
-                    iam:DeleteRolePolicy,
-                    iam:GetRolePolicy,
                     iam:TagRole,
                     iam:UntagRole,
                     iam:ListRolePolicies,
@@ -183,6 +193,20 @@ Resources:
                     iam:ListRoleTags,
                   ]
                 Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/catalog-explorer-CatalogExplorerFunctionRole-*
+              - Sid: ExecRoleBasicPolicyOnly
+                Effect: Allow
+                Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/catalog-explorer-CatalogExplorerFunctionRole-*
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+              - Sid: ExecRolePassToLambdaOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/catalog-explorer-CatalogExplorerFunctionRole-*
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
 
 Outputs:
   DeployRoleArn:

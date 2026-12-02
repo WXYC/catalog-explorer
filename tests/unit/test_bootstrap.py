@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from cfn_yaml import load_template
+from cfn_yaml import load_template, of_type
 
 TEMPLATE = load_template(Path(__file__).parents[2] / "bootstrap" / "deploy-role.yaml")
 RESOURCES: dict[str, Any] = TEMPLATE["Resources"]
@@ -38,7 +38,7 @@ def resolve(arn: Any) -> str:
 
 def test_no_oidc_provider_is_declared() -> None:
     # The account's one GitHub OIDC provider lives in the wxyc-canary-deploy stack (WXYC/wxyc-canary#132).
-    assert not [r for r in RESOURCES.values() if r["Type"] == "AWS::IAM::OIDCProvider"]
+    assert not of_type(TEMPLATE, "AWS::IAM::OIDCProvider")
 
 
 def test_trust_is_pinned_to_main_of_this_repo() -> None:
@@ -66,12 +66,16 @@ def is_wildcard(resource: Any) -> bool:
     return text == "*" or re.fullmatch(r"arn:aws:[^:]+:[^:]*:[^:]*:\*", text) is not None
 
 
+def has_wildcard_resource(statement: dict[str, Any]) -> bool:
+    return any(is_wildcard(r) for r in as_list(statement["Resource"]))
+
+
 def scoped(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [s for s in statements if not any(is_wildcard(r) for r in as_list(s["Resource"]))]
+    return [s for s in statements if not has_wildcard_resource(s)]
 
 
 def test_only_unscopable_reads_are_granted_on_everything() -> None:
-    wildcard = [s for s in STATEMENTS if any(is_wildcard(r) for r in as_list(s["Resource"]))]
+    wildcard = [s for s in STATEMENTS if has_wildcard_resource(s)]
     assert {a for s in wildcard for a in as_list(s["Action"])} == UNSCOPABLE_READS
     for statement in wildcard:
         assert as_list(statement["Resource"]) == ["*"], statement["Sid"]
@@ -148,10 +152,10 @@ def test_other_stacks_resources_are_out_of_reach(resource: str) -> None:
 
 
 def test_certificate_and_domain_belong_to_the_bootstrap_stack() -> None:
-    (cert,) = [r for r in RESOURCES.values() if r["Type"] == "AWS::CertificateManager::Certificate"]
+    (cert,) = of_type(TEMPLATE, "AWS::CertificateManager::Certificate").values()
     assert resolve(cert["Properties"]["DomainName"]) == "catalog.wxyc.org"
     assert cert["Properties"]["ValidationMethod"] == "DNS"
-    (domain,) = [r for r in RESOURCES.values() if r["Type"] == "AWS::ApiGatewayV2::DomainName"]
+    (domain,) = of_type(TEMPLATE, "AWS::ApiGatewayV2::DomainName").values()
     assert resolve(domain["Properties"]["DomainName"]) == "catalog.wxyc.org"
     (config,) = domain["Properties"]["DomainNameConfigurations"]
     assert config["EndpointType"] == "REGIONAL"

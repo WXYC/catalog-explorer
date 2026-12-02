@@ -161,3 +161,18 @@ def test_on_lambda_the_runtime_root_handler_is_replaced(monkeypatch: pytest.Monk
         assert len(root_logger.handlers) == 1
     finally:
         root_logger.handlers = saved
+
+
+async def test_an_unreachable_certs_endpoint_is_reported_once(
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The gate logs its own 503; logging it again would spend the second of the environment's two PostHog events.
+    monkeypatch.setattr(
+        app_module, "make_verifier", lambda config: AccessVerifier(config, jwks_client=StubJWKClient(fail=True))
+    )
+    app_module.gate_settings.cache_clear()
+    with caplog.at_level(logging.ERROR):
+        async with client(app_module.create_app()) as c:
+            response = await c.get("/library", headers=AUTH)
+    assert response.status_code == 503
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1

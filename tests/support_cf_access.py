@@ -12,7 +12,7 @@ from jwt.exceptions import PyJWKClientConnectionError
 
 TEAM = "wxyc.cloudflareaccess.com"
 AUD = "aud-tag-123"
-SALT = b"test-salt"
+SALT = b"test-salt-for-actor-hashes-0123456789"  # at least MIN_SALT_LENGTH
 EMAIL = "dj@example.org"
 
 SIGNING_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)

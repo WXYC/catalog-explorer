@@ -6,14 +6,16 @@ before the deploy bundle is built, so the file ships inside the deployed artifac
 deploy while the previous deployment keeps serving.
 
 Run as ``python -m catalog_explorer.fetch --dest-dir <dir>``. Exit status 0 means ``library.db`` and
-``library.version`` (the asset's ``updated_at``) were written; 1 means nothing was written.
+``library.version`` (the asset's ``updated_at``) were both installed; 1 means neither was.
 """
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import logging
+import os
 import shutil
 import sqlite3
 import sys
@@ -69,45 +71,84 @@ def validate_library_db(path: Path, *, min_rows: int) -> int:
     return int(rows)
 
 
-def download_with_retries(
-    url: str,
-    dest: Path,
-    *,
-    attempts: int = 6,
-    backoff_seconds: float = 20,
-    opener: Opener | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-) -> None:
-    """Download ``url`` to ``dest``, retrying with linear backoff.
+class AssetUnavailableError(Exception):
+    """The release has no ``library.db`` asset right now, or it changed during the download. Worth retrying."""
 
-    Retries cover the window in which discogs-etl's ``gh release upload --clobber`` has deleted the old asset and not
-    yet uploaded the new one, so the URL 404s. ``dest`` is written only once a download completes.
-    """
-    open_url = opener or _default_opener
-    for attempt in range(1, attempts + 1):
-        try:
-            with open_url(url, timeout=120) as response, dest.open("wb") as out:
-                shutil.copyfileobj(response, out)
-            return
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
-            dest.unlink(missing_ok=True)
-            if attempt == attempts:
-                log.error("download of %s failed after %d attempts: %s", url, attempts, exc)
-                raise
-            wait = backoff_seconds * attempt
-            log.warning("download of %s failed (attempt %d/%d): %s; retrying in %ss", url, attempt, attempts, exc, wait)
-            sleep(wait)
+
+RETRYABLE = (OSError, http.client.HTTPException, AssetUnavailableError)
+"""Failures that a later attempt can fix: network errors (``URLError``, ``TimeoutError`` and ``ConnectionError`` are all
+``OSError``), a body cut short (``IncompleteRead``), and an asset that is mid-replacement. A catalog that downloads
+whole but fails validation is not retried: the same asset would fail the same way."""
 
 
 def fetch_asset_version(api_url: str = RELEASE_API_URL, *, opener: Opener | None = None) -> str:
-    """Return the ``updated_at`` of the release's ``library.db`` asset, the version the explorer serves."""
-    request = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json"})
+    """Return the ``updated_at`` of the release's ``library.db`` asset, the version the explorer serves.
+
+    Sends ``GITHUB_TOKEN`` when it is set, because anonymous API calls share a 60-an-hour limit per IP, and CI runners
+    share IPs.
+    """
+    headers = {"Accept": "application/vnd.github+json"}
+    if token := os.environ.get("GITHUB_TOKEN"):
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(api_url, headers=headers)
     with (opener or _default_opener)(request, timeout=30) as response:
         release: dict[str, Any] = json.load(response)
     for asset in release.get("assets", []):
         if asset.get("name") == ASSET_NAME:
             return str(asset["updated_at"])
-    raise LibraryDbInvalidError(f"release has no {ASSET_NAME} asset")
+    raise AssetUnavailableError(f"release has no {ASSET_NAME} asset")
+
+
+def _attempt(dest_dir: Path, *, min_rows: int, opener: Opener) -> tuple[str, int]:
+    """One fetch: read the version, download, confirm the version did not change, validate, then install both files."""
+    version = fetch_asset_version(opener=opener)
+    with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
+        staged_db = Path(tmp) / ASSET_NAME
+        with opener(LIBRARY_DB_URL, timeout=120) as response, staged_db.open("wb") as out:
+            shutil.copyfileobj(response, out)
+        after = fetch_asset_version(opener=opener)
+        if after != version:
+            raise AssetUnavailableError(f"{ASSET_NAME} was replaced during the download ({version} -> {after})")
+        rows = validate_library_db(staged_db, min_rows=min_rows)
+        staged_version = Path(tmp) / "library.version"
+        staged_version.write_text(version)
+        staged_db.replace(dest_dir / ASSET_NAME)
+        staged_version.replace(dest_dir / "library.version")
+    return version, rows
+
+
+def fetch_catalog(
+    dest_dir: Path,
+    *,
+    min_rows: int = DEFAULT_MIN_ROWS,
+    attempts: int = 6,
+    backoff_seconds: float = 20,
+    opener: Opener | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> str:
+    """Install ``library.db`` and the matching ``library.version`` into ``dest_dir``; return the version.
+
+    Retries, with linear backoff, cover the window in which discogs-etl's ``gh release upload --clobber`` has deleted
+    the old asset and not yet uploaded the new one, plus ordinary network failures. The version is read before and
+    after the download, so ``library.version`` always names the file installed beside it. Nothing is installed unless
+    an attempt succeeds completely.
+    """
+    open_url = opener or _default_opener
+    wait = sleep or time.sleep
+    for attempt in range(1, attempts + 1):
+        try:
+            version, rows = _attempt(dest_dir, min_rows=min_rows, opener=open_url)
+        except RETRYABLE as exc:
+            if attempt == attempts:
+                log.error("library.db fetch failed after %d attempts: %s", attempts, exc)
+                raise
+            delay = backoff_seconds * attempt
+            log.warning("library.db fetch failed (attempt %d/%d): %s; retrying in %ss", attempt, attempts, exc, delay)
+            wait(delay)
+            continue
+        log.info("installed library.db version %s with %d library rows", version, rows)
+        return version
+    raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -117,20 +158,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-rows", type=int, default=DEFAULT_MIN_ROWS)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-
-    dest_dir: Path = args.dest_dir
     try:
-        version = fetch_asset_version()
-        with tempfile.TemporaryDirectory(dir=dest_dir) as tmp:
-            staged = Path(tmp) / ASSET_NAME
-            download_with_retries(LIBRARY_DB_URL, staged)
-            rows = validate_library_db(staged, min_rows=args.min_rows)
-            staged.replace(dest_dir / ASSET_NAME)
-        (dest_dir / "library.version").write_text(version)
-    except (LibraryDbInvalidError, urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        fetch_catalog(args.dest_dir, min_rows=args.min_rows)
+    except (LibraryDbInvalidError, *RETRYABLE) as exc:
         log.error("library.db fetch failed: %s", exc)
         return 1
-    log.info("installed library.db version %s with %d library rows", version, rows)
     return 0
 
 

@@ -1,5 +1,6 @@
 """The bootstrap stack's deploy role: trusted only from main, and unable to widen its own permissions."""
 
+import re
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,10 @@ def test_no_oidc_provider_is_declared() -> None:
 def test_trust_is_pinned_to_main_of_this_repo() -> None:
     (statement,) = ROLE["AssumeRolePolicyDocument"]["Statement"]
     assert statement["Action"] == "sts:AssumeRoleWithWebIdentity"
+    federated = statement["Principal"]["Federated"]["!If"]
+    assert federated[0] == "DeriveOidcProviderArn"
+    assert resolve(federated[1]) == f"arn:aws:iam::{ACCOUNT}:oidc-provider/token.actions.githubusercontent.com"
+    assert set(statement["Principal"]) == {"Federated"}
     assert set(statement["Condition"]) == {"StringEquals"}  # never StringLike
     condition = statement["Condition"]["StringEquals"]
     assert condition["token.actions.githubusercontent.com:aud"] == "sts.amazonaws.com"
@@ -55,13 +60,21 @@ def test_the_role_is_named_outside_the_prefix_it_manages() -> None:
     assert ROLE["RoleName"] == "wxyc-catalog-explorer-deploy"
 
 
+def is_wildcard(resource: Any) -> bool:
+    """A resource that matches everything: ``*`` itself, or an ARN whose whole resource part is ``*``."""
+    text = resolve(resource)
+    return text == "*" or re.fullmatch(r"arn:aws:[^:]+:[^:]*:[^:]*:\*", text) is not None
+
+
 def scoped(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [s for s in statements if s["Resource"] != "*"]
+    return [s for s in statements if not any(is_wildcard(r) for r in as_list(s["Resource"]))]
 
 
 def test_only_unscopable_reads_are_granted_on_everything() -> None:
-    wildcard = [s for s in STATEMENTS if s["Resource"] == "*"]
+    wildcard = [s for s in STATEMENTS if any(is_wildcard(r) for r in as_list(s["Resource"]))]
     assert {a for s in wildcard for a in as_list(s["Action"])} == UNSCOPABLE_READS
+    for statement in wildcard:
+        assert as_list(statement["Resource"]) == ["*"], statement["Sid"]
 
 
 def test_no_grant_reaches_the_deploy_role_itself() -> None:
@@ -71,12 +84,47 @@ def test_no_grant_reaches_the_deploy_role_itself() -> None:
             assert not fnmatchcase(own_arn, resolve(resource)), statement["Sid"]
 
 
-def test_iam_grants_are_an_explicit_list_without_trust_edits() -> None:
-    iam = [s for s in STATEMENTS if any(str(a).startswith("iam:") for a in as_list(s["Action"]))]
-    actions = {a for s in iam for a in as_list(s["Action"])}
+IAM_STATEMENTS = [s for s in STATEMENTS if any(str(a).startswith("iam:") for a in as_list(s["Action"]))]
+BASIC_EXECUTION = "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+
+
+def by_action(action: str) -> list[dict[str, Any]]:
+    return [s for s in IAM_STATEMENTS if action in as_list(s["Action"])]
+
+
+def test_iam_grants_are_an_explicit_list_without_trust_or_inline_policy_edits() -> None:
+    actions = {a for s in IAM_STATEMENTS for a in as_list(s["Action"])}
     assert not [a for a in actions if "*" in a]
-    assert "iam:UpdateAssumeRolePolicy" not in actions
-    assert {resolve(r) for s in iam for r in as_list(s["Resource"])} == {
+    assert not actions & {"iam:UpdateAssumeRolePolicy", "iam:PutRolePolicy", "iam:DeleteRolePolicy"}
+
+
+@pytest.mark.parametrize("action", ["iam:AttachRolePolicy", "iam:DetachRolePolicy"])
+def test_only_the_basic_execution_policy_can_be_attached(action: str) -> None:
+    # Without this, the role could attach AdministratorAccess to the execution role and run its own code as it.
+    (statement,) = by_action(action)
+    assert statement["Condition"] == {"ArnEquals": {"iam:PolicyARN": BASIC_EXECUTION}}
+
+
+def test_the_execution_role_can_be_passed_only_to_lambda() -> None:
+    (statement,) = by_action("iam:PassRole")
+    assert statement["Condition"] == {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}}
+
+
+def test_sam_artifacts_are_writable_only_under_this_stacks_prefix() -> None:
+    writes = [s for s in STATEMENTS if "s3:PutObject" in as_list(s["Action"])]
+    assert [resolve(r) for s in writes for r in as_list(s["Resource"])] == [
+        "arn:aws:s3:::aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi/catalog-explorer/*"
+    ]
+
+
+@pytest.mark.parametrize("logical_id", ["Certificate", "CustomDomain"])
+def test_certificate_and_domain_survive_a_stack_deletion(logical_id: str) -> None:
+    assert RESOURCES[logical_id]["DeletionPolicy"] == "Retain"
+    assert RESOURCES[logical_id]["UpdateReplacePolicy"] == "Retain"
+
+
+def test_iam_grants_cover_only_the_execution_role() -> None:
+    assert {resolve(r) for s in IAM_STATEMENTS for r in as_list(s["Resource"])} == {
         f"arn:aws:iam::{ACCOUNT}:role/catalog-explorer-CatalogExplorerFunctionRole-*"
     }
 
@@ -89,8 +137,9 @@ def test_iam_grants_are_an_explicit_list_without_trust_edits() -> None:
         f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:wxyc-canary",
         f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/catalog-explorer-deploy/1111",
         "arn:aws:apigateway:us-east-1::/domainnames/api.wxyc.org/apimappings",
+        "arn:aws:s3:::aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi/wxyc-canary/0123abcd",
     ],
-    ids=["canary-role", "discogs-role", "canary-function", "bootstrap-stack", "other-domain"],
+    ids=["canary-role", "discogs-role", "canary-function", "bootstrap-stack", "other-domain", "canary-artifact"],
 )
 def test_other_stacks_resources_are_out_of_reach(resource: str) -> None:
     for statement in scoped(STATEMENTS):

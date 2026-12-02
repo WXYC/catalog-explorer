@@ -6,8 +6,10 @@
 
 - **Trust:** only `repo:WXYC/catalog-explorer:ref:refs/heads/main`, by exact match (`StringEquals`). No other branch, tag or fork PR can assume it.
 - **Grants:** CloudFormation on `stack/catalog-explorer/*` plus change sets and the SAM transform; the SAM managed bucket; `lambda:*`, alarms, logs and SNS on `catalog-explorer*` names; HTTP APIs; and the API mappings of `catalog.wxyc.org`.
-  - The HTTP API grant (`/apis/*`) is **account-wide over HTTP APIs**. An API's id is generated at creation, so there is no tighter ARN.
-- **IAM:** an explicit action list, on SAM's generated execution role only (`catalog-explorer-CatalogExplorerFunctionRole-*`).
+  - The HTTP API grant (`/apis/*`) is **account-wide over HTTP APIs**. An API's id is generated at creation, so there is no tighter ARN. Tag conditions (`aws:ResourceTag`) could narrow it, but whether every call SAM makes carries the tag is unverified, so that is left until a working deploy can prove it.
+- **Certificate and domain** are retained if the stack is deleted or a change would replace them, because a new domain breaks the Cloudflare CNAME.
+- **IAM:** an explicit action list, on SAM's generated execution role only (`catalog-explorer-CatalogExplorerFunctionRole-*`). The only policy it may attach there is `AWSLambdaBasicExecutionRole`, it may write no inline policy, and it may pass the role only to Lambda. Without those limits it could attach `AdministratorAccess` to the execution role and run its own code as the function.
+- **SAM bucket:** objects only under `catalog-explorer/`, never other stacks' artifacts.
   - The role itself is named outside that pattern, so it **cannot edit its own policy or trust**. wxyc-canary's role can (WXYC/wxyc-canary#133).
   - `tests/unit/test_bootstrap.py` and `simulate-deploy-role.sh` both check this.
 - **No OIDC provider:** the template declares none. The account's single provider belongs to the `wxyc-canary-deploy` stack, and this template references it by its derived ARN, as discogs-etl does. Extracting it into a shared stack is WXYC/wxyc-canary#132.
@@ -23,10 +25,13 @@ aws cloudformation deploy --profile wxyc-api --region us-east-1 \
   --template-file bootstrap/deploy-role.yaml \
   --capabilities CAPABILITY_NAMED_IAM
 
-# 2. In another shell, read the validation record, then add it in Cloudflare as a CNAME, DNS only (grey cloud).
-aws acm describe-certificate --profile wxyc-api --region us-east-1 \
-  --certificate-arn "$(aws acm list-certificates --profile wxyc-api --region us-east-1 \
-      --query "CertificateSummaryList[?DomainName=='catalog.wxyc.org'].CertificateArn | [0]" --output text)" \
+# 2. In another shell, once the stack's events show the Certificate as CREATE_IN_PROGRESS, read its validation
+#    record and add it in Cloudflare as a CNAME, DNS only (grey cloud). The ARN comes from this stack, so an older
+#    catalog.wxyc.org certificate in the account cannot be picked by mistake.
+cert_arn=$(aws cloudformation describe-stack-resource --profile wxyc-api --region us-east-1 \
+  --stack-name catalog-explorer-deploy --logical-resource-id Certificate \
+  --query StackResourceDetail.PhysicalResourceId --output text)
+aws acm describe-certificate --profile wxyc-api --region us-east-1 --certificate-arn "$cert_arn" \
   --query 'Certificate.DomainValidationOptions[0].ResourceRecord'
 
 # 3. Once step 1 finishes, read the outputs.

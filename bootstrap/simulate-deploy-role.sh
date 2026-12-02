@@ -24,19 +24,31 @@ ROLE_ARN="arn:aws:iam::${ACCOUNT}:role/wxyc-catalog-explorer-deploy"
 STACK="arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/catalog-explorer/1111-2222"
 APIGW="arn:aws:apigateway:${REGION}:"
 EXEC_ROLE="arn:aws:iam::${ACCOUNT}:role/catalog-explorer-CatalogExplorerFunctionRole-ABC123"
+BASIC_EXECUTION="arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+ADMIN="arn:aws:iam::aws:policy/AdministratorAccess"
+
+policy_arn() { printf 'ContextKeyName=iam:PolicyARN,ContextKeyType=string,ContextKeyValues=%s' "$1"; }
+passed_to() { printf 'ContextKeyName=iam:PassedToService,ContextKeyType=string,ContextKeyValues=%s' "$1"; }
 
 failures=0
 
-decide() { # decide <action> <resource-arn>
+# Fail fast on credentials, so an expired SSO session is not reported as a broken role.
+if ! caller="$(aws sts get-caller-identity --profile "$PROFILE" --query Arn --output text 2>&1)"; then
+    echo "Cannot call AWS with profile $PROFILE: $caller" >&2
+    echo "Run: aws sso login --profile $PROFILE" >&2
+    exit 2
+fi
+
+decide() { # decide <action> <resource-arn> [extra simulate args...]
     aws iam simulate-principal-policy --profile "$PROFILE" \
         --policy-source-arn "$ROLE_ARN" \
-        --action-names "$1" --resource-arns "$2" \
-        --query 'EvaluationResults[0].EvalDecision' --output text 2>/dev/null
+        --action-names "$1" --resource-arns "$2" "${@:3}" \
+        --query 'EvaluationResults[0].EvalDecision' --output text
 }
 
-check() { # check <expected> <action> <resource-arn>
+check() { # check <expected> <action> <resource-arn> [extra simulate args...]
     local got
-    got="$(decide "$2" "$3")"
+    got="$(decide "$2" "$3" "${@:4}")"
     if [ "$got" = "$1" ]; then
         printf '  ok       %-36s %s\n' "$2" "$got"
     else
@@ -65,14 +77,12 @@ check allowed apigateway:DELETE "${APIGW}:/domainnames/catalog.wxyc.org/apimappi
 check allowed apigateway:GET "${APIGW}:/domainnames/catalog.wxyc.org"
 check allowed sns:CreateTopic "arn:aws:sns:${REGION}:${ACCOUNT}:catalog-explorer-alerts"
 check allowed sns:Subscribe "arn:aws:sns:${REGION}:${ACCOUNT}:catalog-explorer-alerts"
-check allowed sns:GetSubscriptionAttributes \
-    "arn:aws:sns:${REGION}:${ACCOUNT}:catalog-explorer-alerts:0b1c2d3e-0000-0000-0000-000000000000"
 check allowed cloudwatch:PutMetricAlarm "arn:aws:cloudwatch:${REGION}:${ACCOUNT}:alarm:catalog-explorer-errors"
 check allowed logs:CreateLogGroup "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:/aws/lambda/catalog-explorer:*"
 check allowed logs:ListTagsForResource "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:/aws/lambda/catalog-explorer"
 check allowed iam:CreateRole "$EXEC_ROLE"
-check allowed iam:PassRole "$EXEC_ROLE"
-check allowed iam:AttachRolePolicy "$EXEC_ROLE"
+check allowed iam:PassRole "$EXEC_ROLE" --context-entries "$(passed_to lambda.amazonaws.com)"
+check allowed iam:AttachRolePolicy "$EXEC_ROLE" --context-entries "$(policy_arn "$BASIC_EXECUTION")"
 
 echo
 echo "Negative controls (expect implicitDeny; a pass here is a real finding):"
@@ -81,6 +91,12 @@ check implicitDeny iam:PutRolePolicy "$ROLE_ARN"
 check implicitDeny iam:AttachRolePolicy "$ROLE_ARN"
 check implicitDeny iam:UpdateAssumeRolePolicy "$ROLE_ARN"
 check implicitDeny iam:UpdateAssumeRolePolicy "$EXEC_ROLE"
+# Nor escalate through the execution role: no other managed policy, no inline policy, no other service.
+check implicitDeny iam:AttachRolePolicy "$EXEC_ROLE" --context-entries "$(policy_arn "$ADMIN")"
+check implicitDeny iam:PutRolePolicy "$EXEC_ROLE"
+check implicitDeny iam:PassRole "$EXEC_ROLE" --context-entries "$(passed_to ec2.amazonaws.com)"
+check implicitDeny s3:PutObject \
+    "arn:aws:s3:::aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi/wxyc-canary/0123abcd"
 # Nor anyone else's stack, role, function or domain, nor this bootstrap stack.
 check implicitDeny cloudformation:DeleteStack \
     "arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/catalog-explorer-deploy/1111-2222"

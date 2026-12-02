@@ -38,6 +38,13 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 ASSERTION_HEADER = b"cf-access-jwt-assertion"
 HEALTHZ_PATH = "/healthz"
 _MAX_LOGGED_TARGET = 500
+MIN_SALT_LENGTH = 32
+"""A shorter log salt is refused: against a short key, hashing each address on the small, known DJ allowlist would
+re-identify who ran which query."""
+JWKS_TIMEOUT_SECONDS = 3
+"""Well inside the Lambda timeout (10 s), so a hung certs endpoint still ends in the gate's 503 and ERROR log."""
+CLOCK_LEEWAY_SECONDS = 10
+"""Tolerates Cloudflare's clock running slightly ahead of the origin's, which would otherwise reject a fresh token."""
 
 
 @dataclass(frozen=True)
@@ -53,11 +60,12 @@ class AccessConfig:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> AccessConfig | None:
-        """Read the config from ``env``; ``None`` (refuse everything) unless all three values are set."""
+        """Read the config from ``env``; ``None`` (refuse everything) unless all three values are set and the salt is
+        at least :data:`MIN_SALT_LENGTH` characters."""
         team = env.get("CF_ACCESS_TEAM_DOMAIN", "").strip().removeprefix("https://").rstrip("/")
         audience = env.get("CF_ACCESS_AUD", "").strip()
-        salt = env.get("QUERY_LOG_SALT", "")
-        if not (team and audience and salt):
+        salt = env.get("QUERY_LOG_SALT", "").strip()
+        if not (team and audience and len(salt) >= MIN_SALT_LENGTH):
             return None
         return cls(team_domain=team, audience=audience, log_salt=salt.encode())
 
@@ -73,7 +81,9 @@ class AccessVerifier:
     def __init__(self, config: AccessConfig, *, jwks_client: PyJWKClient | None = None) -> None:
         self._config = config
         self._issuer = f"https://{config.team_domain}"
-        self._jwks = jwks_client or PyJWKClient(f"{self._issuer}/cdn-cgi/access/certs", cache_keys=True)
+        self._jwks = jwks_client or PyJWKClient(
+            f"{self._issuer}/cdn-cgi/access/certs", cache_keys=True, timeout=JWKS_TIMEOUT_SECONDS
+        )
 
     def verify(self, token: str) -> str:
         """Return the token's identity (the user's email, or a service token's common name).
@@ -88,6 +98,7 @@ class AccessVerifier:
             algorithms=["RS256"],
             audience=self._config.audience,
             issuer=self._issuer,
+            leeway=CLOCK_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "aud", "iss"]},
         )
         identity = claims.get("email") or claims.get("common_name")

@@ -118,23 +118,41 @@ def test_actor_hash_is_keyed_and_stable() -> None:
     assert len(actor_hash(EMAIL, SALT)) == 16
 
 
+S = SALT.decode()
+
+
 @pytest.mark.parametrize(
     ("env", "expected"),
     [
         ({}, None),
         ({"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD}, None),
-        ({"CF_ACCESS_TEAM_DOMAIN": TEAM, "QUERY_LOG_SALT": "s"}, None),
-        ({"CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": "s"}, None),
-        ({"CF_ACCESS_TEAM_DOMAIN": " ", "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": "s"}, None),
+        ({"CF_ACCESS_TEAM_DOMAIN": TEAM, "QUERY_LOG_SALT": S}, None),
+        ({"CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": S}, None),
+        ({"CF_ACCESS_TEAM_DOMAIN": " ", "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": S}, None),
+        ({"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": " "}, None),
+        ({"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": "x" * 31}, None),
         (
-            {"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": "s"},
-            AccessConfig(team_domain=TEAM, audience=AUD, log_salt=b"s"),
+            {"CF_ACCESS_TEAM_DOMAIN": TEAM, "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": S},
+            AccessConfig(team_domain=TEAM, audience=AUD, log_salt=SALT),
         ),
         (
-            {"CF_ACCESS_TEAM_DOMAIN": f"https://{TEAM}/", "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": "s"},
-            AccessConfig(team_domain=TEAM, audience=AUD, log_salt=b"s"),
+            {"CF_ACCESS_TEAM_DOMAIN": f"https://{TEAM}/", "CF_ACCESS_AUD": AUD, "QUERY_LOG_SALT": f" {S}\n"},
+            AccessConfig(team_domain=TEAM, audience=AUD, log_salt=SALT),
         ),
     ],
+    ids=["empty", "no-salt", "no-aud", "no-team", "blank-team", "blank-salt", "short-salt", "complete", "normalized"],
 )
-def test_config_from_env_requires_all_three_values(env: dict[str, str], expected: AccessConfig | None) -> None:
+def test_config_needs_all_three_values_and_a_strong_salt(env: dict[str, str], expected: AccessConfig | None) -> None:
     assert AccessConfig.from_env(env) == expected
+
+
+def test_a_slightly_early_token_is_accepted() -> None:
+    # Cloudflare's clock may run a second or two ahead of the origin's.
+    verifier = AccessVerifier(CONFIG, jwks_client=StubJWKClient())
+    assert verifier.verify(make_token(iat=int(time.time()) + 5)) == EMAIL
+
+
+def test_the_key_fetch_gives_up_well_inside_the_lambda_timeout() -> None:
+    # Lambda's timeout is 10 s; PyJWT's default fetch timeout is 30 s, which would turn a hung certs endpoint into a
+    # bare platform timeout instead of the gate's 503 and ERROR log.
+    assert AccessVerifier(CONFIG)._jwks.timeout <= 3

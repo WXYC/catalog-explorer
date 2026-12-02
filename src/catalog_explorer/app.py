@@ -38,7 +38,9 @@ SETTINGS: dict[str, Any] = {
     "allow_csv_stream": False,
 }
 """Datasette settings that cap what one request can cost. Downloading the whole database and streaming every row as CSV
-are off because a Lambda response is capped at 6 MB; the published ``library.db`` asset is the way to get all of it."""
+are off because a Lambda response is capped at 6 MB; the published ``library.db`` asset is the way to get all of it.
+The row cap does not bound bytes: a query that aggregates the catalog into one huge value can still exceed 6 MB, and
+Lambda then answers 502. That costs the DJ who asked, nobody else, so it is accepted rather than guarded."""
 
 INCOMPLETE_CONFIG = "Cloudflare Access config is incomplete; refusing every request except GET /healthz"
 
@@ -112,7 +114,10 @@ def gate_settings() -> tuple[AccessConfig | None, AccessVerifier | None, str]:
 
 
 class ServerErrorLogger:
-    """Log every 5xx response and unhandled exception as an ERROR, with the path but never the query string.
+    """Log every 5xx response but 503, and every unhandled exception, as ERROR, with the path but not the query string.
+
+    503 is skipped because it is the gate's own answer to an unreachable certs endpoint, which the gate has already
+    logged; logging it twice would spend both of the environment's PostHog events on one incident.
 
     Datasette turns an unhandled exception into a 500 page and prints the traceback without a log record, so without
     this layer no server error would reach PostHog.
@@ -128,8 +133,12 @@ class ServerErrorLogger:
         where = f"{scope.get('method', '?')} {scope.get('path', '?')}"
 
         async def watching_send(message: dict[str, Any]) -> None:
-            if message.get("type") == "http.response.start" and int(message.get("status", 200)) >= 500:
-                log.error("server error %s on %s", message["status"], where)
+            if (
+                message.get("type") == "http.response.start"
+                and (status := int(message.get("status", 200))) >= 500
+                and status != 503
+            ):
+                log.error("server error %s on %s", status, where)
             await send(message)
 
         try:

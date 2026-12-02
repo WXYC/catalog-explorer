@@ -1,4 +1,4 @@
-"""The real published asset: it exists, carries a version, passes the build-time checks, and runs every canned query."""
+"""The real published asset: it fetches whole with its version, and every canned query runs against its schema."""
 
 import re
 import sqlite3
@@ -9,25 +9,28 @@ import yaml
 
 from catalog_explorer import fetch
 
-
-@pytest.mark.external_api
-def test_published_library_db_passes_the_build_time_checks(tmp_path: Path) -> None:
-    version = fetch.fetch_asset_version()
-    assert version.endswith("Z")
-    dest = tmp_path / "library.db"
-    fetch.download_with_retries(fetch.LIBRARY_DB_URL, dest, attempts=3, backoff_seconds=5)
-    assert fetch.validate_library_db(dest, min_rows=fetch.DEFAULT_MIN_ROWS) >= fetch.DEFAULT_MIN_ROWS
+pytestmark = pytest.mark.external_api
 
 
-@pytest.mark.external_api
-def test_every_canned_query_runs_against_the_published_schema(tmp_path: Path) -> None:
-    dest = tmp_path / "library.db"
-    fetch.download_with_retries(fetch.LIBRARY_DB_URL, dest, attempts=3, backoff_seconds=5)
+@pytest.fixture(scope="module")
+def published(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    dest = tmp_path_factory.mktemp("published")
+    fetch.fetch_catalog(dest, attempts=3, backoff_seconds=5)
+    return dest
+
+
+def test_published_library_db_passes_the_deploy_time_checks(published: Path) -> None:
+    assert (published / "library.version").read_text().endswith("Z")
+    assert fetch.validate_library_db(published / "library.db", min_rows=fetch.DEFAULT_MIN_ROWS) > 0
+
+
+def test_every_canned_query_runs_against_the_published_schema(published: Path) -> None:
     metadata = yaml.safe_load((Path(__file__).parents[2] / "metadata.yaml").read_text())
-    queries = metadata["databases"]["library"]["queries"]
-    conn = sqlite3.connect(f"file:{dest}?mode=ro", uri=True)
-    for name, query in queries.items():
-        sql = query["sql"]
-        params = {name: "Stereolab" for name in re.findall(r":(\w+)", sql)}
-        conn.execute(f"select * from ({sql}) limit 1", params).fetchall()  # raises on a column the schema lacks
-    conn.close()
+    conn = sqlite3.connect(f"file:{published / 'library.db'}?mode=ro", uri=True)
+    try:
+        for query in metadata["databases"]["library"]["queries"].values():
+            sql = query["sql"]
+            params = {name: "Stereolab" for name in re.findall(r":(\w+)", sql)}
+            conn.execute(f"select * from ({sql}) limit 1", params).fetchall()  # raises on a column the schema lacks
+    finally:
+        conn.close()

@@ -76,7 +76,7 @@ def test_asset_version_is_the_library_db_assets_updated_at() -> None:
         ]
     }
     opener = scripted_opener([json.dumps(release).encode()])
-    assert fetch.fetch_asset_version("https://example.invalid/release", opener=opener) == "2026-12-01T01:35:50Z"
+    assert fetch.fetch_asset_version(opener) == "2026-12-01T01:35:50Z"
 
 
 def release(version: str | None) -> bytes:
@@ -161,7 +161,7 @@ def test_the_release_lookup_is_authenticated_when_a_token_is_set(monkeypatch: py
         seen.append(request)
         return FakeResponse(release(V1))
 
-    fetch.fetch_asset_version("https://example.invalid/release", opener=opener)
+    fetch.fetch_asset_version(opener)
     assert seen[0].get_header("Authorization") == "Bearer ghs_example"
 
 
@@ -177,3 +177,10 @@ def test_main_reports_failure_without_a_traceback(out: Path, monkeypatch: pytest
     monkeypatch.setattr("catalog_explorer.fetch.time.sleep", lambda _: None)
     assert fetch.main(["--dest-dir", str(out), "--min-rows", "3"]) == 1
     assert list(out.iterdir()) == []
+
+
+def test_a_local_failure_is_not_retried(tmp_path: Path, catalog: bytes) -> None:
+    sleeps: list[float] = []
+    with pytest.raises(FileNotFoundError):
+        run_fetch(tmp_path / "missing-dir", [release(V1), catalog, release(V1)], sleeps)
+    assert sleeps == []

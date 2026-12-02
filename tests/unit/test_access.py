@@ -27,10 +27,15 @@ def client_for(gate: AccessGate) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=gate), base_url="https://catalog.wxyc.org")
 
 
-def gate(*, verifier: AccessVerifier | None = None, config: AccessConfig | None = CONFIG) -> AccessGate:
-    if verifier is None and config is not None:
-        verifier = AccessVerifier(config, jwks_client=StubJWKClient())
-    return AccessGate(inner_app, verifier=verifier, config=config, library_version="2026-12-01T01:35:50Z")
+UNCONFIGURED = object()
+
+
+def gate(*, verifier: AccessVerifier | object | None = None) -> AccessGate:
+    """A gate over a stub app: a working verifier by default, or none at all with ``UNCONFIGURED``."""
+    if verifier is UNCONFIGURED:
+        return AccessGate(inner_app, verifier=None, library_version="2026-12-01T01:35:50Z")
+    chosen = verifier if isinstance(verifier, AccessVerifier) else AccessVerifier(CONFIG, jwks_client=StubJWKClient())
+    return AccessGate(inner_app, verifier=chosen, library_version="2026-12-01T01:35:50Z")
 
 
 async def test_valid_assertion_reaches_the_catalog() -> None:
@@ -69,13 +74,13 @@ async def test_request_without_a_valid_assertion_is_forbidden(token: str | None)
 
 
 async def test_unset_config_forbids_everything_even_with_a_valid_token() -> None:
-    async with client_for(gate(verifier=None, config=None)) as client:
+    async with client_for(gate(verifier=UNCONFIGURED)) as client:
         response = await client.get("/library", headers={"Cf-Access-Jwt-Assertion": make_token()})
     assert response.status_code == 403
 
 
 async def test_healthz_needs_no_assertion_and_returns_no_catalog_data() -> None:
-    async with client_for(gate(verifier=None, config=None)) as client:
+    async with client_for(gate(verifier=UNCONFIGURED)) as client:
         response = await client.get("/healthz")
     assert response.status_code == 200
     assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z"}

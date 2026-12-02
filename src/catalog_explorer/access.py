@@ -79,7 +79,7 @@ class AccessVerifier:
     """Verifies ``Cf-Access-Jwt-Assertion`` tokens against the team's published signing keys."""
 
     def __init__(self, config: AccessConfig, *, jwks_client: PyJWKClient | None = None) -> None:
-        self._config = config
+        self.config = config
         self._issuer = f"https://{config.team_domain}"
         self._jwks = jwks_client or PyJWKClient(
             f"{self._issuer}/cdn-cgi/access/certs", cache_keys=True, timeout=JWKS_TIMEOUT_SECONDS
@@ -96,7 +96,7 @@ class AccessVerifier:
             token,
             signing_key.key,
             algorithms=["RS256"],
-            audience=self._config.audience,
+            audience=self.config.audience,
             issuer=self._issuer,
             leeway=CLOCK_LEEWAY_SECONDS,
             options={"require": ["exp", "iat", "aud", "iss"]},
@@ -115,12 +115,11 @@ class AccessGate:
         app: ASGIApp,
         *,
         verifier: AccessVerifier | None,
-        config: AccessConfig | None,
         library_version: str,
     ) -> None:
+        """``verifier`` is ``None`` when the Access config is incomplete; every request but healthz is then refused."""
         self._app = app
-        self._verifier = verifier if config is not None else None
-        self._config = config
+        self._verifier = verifier
         self._healthz_body = json.dumps({"ok": True, "library_version": library_version}).encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -135,7 +134,7 @@ class AccessGate:
             return
 
         token = _header(scope, ASSERTION_HEADER)
-        if self._verifier is None or self._config is None or token is None:
+        if self._verifier is None or token is None:
             await _respond(send, 403, b"Forbidden", b"text/plain")
             return
         try:
@@ -154,7 +153,7 @@ class AccessGate:
             target += "?" + scope["query_string"].decode("latin-1")
         log.info(
             "request actor=%s %s %s",
-            actor_hash(identity, self._config.log_salt),
+            actor_hash(identity, self._verifier.config.log_salt),
             scope["method"],
             target[:_MAX_LOGGED_TARGET],
         )

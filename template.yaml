@@ -27,6 +27,13 @@ Parameters:
     NoEcho: true
     Default: ''
     Description: PostHog Services project key for error reporting (GitHub secret). Empty disables reporting.
+  DeployedCommit:
+    Type: String
+    Default: unknown
+    AllowedPattern: '^([0-9a-f]{40}|unknown)$'
+    Description: >
+      The git commit being deployed. The deploy workflow reads it back from the function's configuration, so a
+      scheduled run can tell that a push has not been deployed (for example when its own run was cancelled).
   AlertEmail:
     Type: String
     AllowedPattern: '^[^@\s]+@[^@\s]+$'
@@ -46,7 +53,8 @@ Resources:
       MemorySize: 1024
       Timeout: 10
       # One Datasette page fetches ~7 static files in parallel over HTTP/2, and each is its own invocation, so a
-      # lower cap would throttle a single DJ's page load. This caps cost and abuse, not the error budget.
+      # lower cap would throttle a single DJ's page load. This caps cost and abuse, not the error budget. AWS keeps
+      # 100 executions unreserved, so this needs an account limit of at least 120 (it is 1,000, checked 2026-12-01).
       ReservedConcurrentExecutions: 20
       LoggingConfig:
         LogGroup: !Ref LogGroup
@@ -57,6 +65,7 @@ Resources:
           QUERY_LOG_SALT: !Ref QueryLogSalt
           POSTHOG_ERRORS_API_KEY: !Ref PostHogErrorsApiKey
           WXYC_ENVIRONMENT: production
+          DEPLOYED_COMMIT: !Ref DeployedCommit
       Events:
         Http:
           Type: HttpApi

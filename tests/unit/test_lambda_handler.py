@@ -1,7 +1,9 @@
 """The Lambda entry point: API Gateway HTTP API (payload v2) events through Mangum to the gated app."""
 
 import base64
+import importlib
 import json
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -129,3 +131,47 @@ def test_the_app_is_built_once_per_execution_environment(bundle: Path, monkeypat
     lambda_handler.handler(http_event("/healthz"), Context())
     lambda_handler.handler(http_event("/healthz"), Context())
     assert builds == ["build"]
+
+
+def test_an_exception_in_the_app_is_reported_once(
+    bundle: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # ServerErrorLogger logs it; Mangum must not log it again, or one failure spends both of the environment's
+    # PostHog events.
+    class Exploding:
+        def app(self) -> Any:
+            async def raising(scope: Any, receive: Any, send: Any) -> None:
+                raise RuntimeError("boom")
+
+            return raising
+
+    monkeypatch.setattr(app_module, "build_datasette", lambda root: Exploding())
+    with caplog.at_level(logging.ERROR):
+        response = lambda_handler.handler(
+            http_event("/library", headers={"cf-access-jwt-assertion": make_token()}), Context()
+        )
+    assert response["statusCode"] == 500
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+
+
+def test_on_lambda_the_app_is_built_during_init(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Building it in the init phase keeps Datasette's startup out of the first DJ request's 10 s budget.
+    builds: list[str] = []
+    real = app_module.create_app
+
+    def counting_create_app() -> Any:
+        builds.append("build")
+        return real()
+
+    monkeypatch.setattr(app_module, "create_app", counting_create_app)
+    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "catalog-explorer")
+    importlib.reload(lambda_handler)
+    assert builds == ["build"]
+    lambda_handler.handler(http_event("/healthz"), Context())
+    assert builds == ["build"]
+
+
+def test_off_lambda_importing_the_handler_builds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
+    monkeypatch.setattr(app_module, "create_app", lambda: pytest.fail("built at import"))
+    importlib.reload(lambda_handler)

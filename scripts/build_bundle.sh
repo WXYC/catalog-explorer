@@ -6,6 +6,7 @@
 #   build/metadata.yaml      Datasette descriptions and canned queries
 #   build/library.db         the published catalog, fetched and checked (integrity, tables, row floor)
 #   build/library.version    the asset's updated_at, which /healthz reports
+#   build/inspect-data.json  `datasette inspect` output, so cold starts skip hashing and counting the catalog
 #
 # A failed or short fetch exits non-zero, so the deploy stops and the live function keeps its current bundle.
 # Usage: scripts/build_bundle.sh            (CI and local)
@@ -38,6 +39,8 @@ else
   log "fetching and checking library.db"
   uv run --no-sync python -m catalog_explorer.fetch --dest-dir build
   log "library.version: $(cat build/library.version)"
+  log "precomputing Datasette's inspection data (hash, size, table counts)"
+  uv run --no-sync datasette inspect build/library.db --inspect-file build/inspect-data.json
 fi
 
 log "done: $(du -sh build | cut -f1)"

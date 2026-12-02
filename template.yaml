@@ -32,8 +32,8 @@ Parameters:
     Default: unknown
     AllowedPattern: '^([0-9a-f]{40}|unknown)$'
     Description: >
-      The git commit being deployed. The deploy workflow reads it back from the function's configuration, so a
-      scheduled run can tell that a push has not been deployed (for example when its own run was cancelled).
+      The git commit being deployed. /healthz reports it alongside library_version, so the deploy workflow can tell
+      that a push has not been deployed (for example when its own run was cancelled) and verify code-only deploys.
   AlertEmail:
     Type: String
     AllowedPattern: '^[^@\s]+@[^@\s]+$'

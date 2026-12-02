@@ -8,8 +8,8 @@ from typing import Any
 
 import httpx
 import pytest
-from support_cf_access import AUD, SALT, TEAM, StubJWKClient, make_token
-from tests_fixtures import make_library_db
+from support_app import install_app_root
+from support_cf_access import StubJWKClient, make_token
 
 from catalog_explorer import app as app_module
 from catalog_explorer.access import AccessGate, AccessVerifier
@@ -20,16 +20,7 @@ INCOMPLETE = "Cloudflare Access config is incomplete; refusing every request exc
 
 @pytest.fixture
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    make_library_db(tmp_path / "library.db", rows=3)
-    (tmp_path / "library.version").write_text("2026-12-01T01:35:50Z\n")
-    (tmp_path / "metadata.yaml").write_text("title: test\n")
-    monkeypatch.setenv("CATALOG_EXPLORER_ROOT", str(tmp_path))
-    monkeypatch.delenv("LAMBDA_TASK_ROOT", raising=False)
-    monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", TEAM)
-    monkeypatch.setenv("CF_ACCESS_AUD", AUD)
-    monkeypatch.setenv("QUERY_LOG_SALT", SALT.decode())
-    monkeypatch.setattr(app_module, "_init_logging", lambda: None)
-    monkeypatch.setattr(app_module, "make_verifier", lambda config: AccessVerifier(config, jwks_client=StubJWKClient()))
+    install_app_root(tmp_path, monkeypatch, via="CATALOG_EXPLORER_ROOT", version="2026-12-01T01:35:50Z")
     app_module.gate_settings.cache_clear()
     yield tmp_path
     app_module.gate_settings.cache_clear()
@@ -76,7 +67,7 @@ async def test_no_catalog_explorer_plugin_is_loaded(root: Path) -> None:
 async def test_healthz_reports_the_bundled_version(root: Path) -> None:
     async with client(app_module.create_app()) as c:
         response = await c.get("/healthz")
-    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z"}
+    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z", "commit": "unknown"}
 
 
 def test_root_prefers_explicit_override_then_lambda_task_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -123,21 +114,31 @@ async def test_a_server_error_is_logged_once_without_the_query_string(
     assert errors == ["server error 500 on GET /library.json"]
 
 
-async def test_an_exception_from_the_app_is_logged_and_still_raised(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("started", [False, True], ids=["before-response", "mid-response"])
+async def test_an_exception_from_the_app_is_logged_once_and_answered(
+    caplog: pytest.LogCaptureFixture, started: bool
+) -> None:
+    # Answered here rather than re-raised, so no outer layer (uvicorn, Mangum) logs the same failure again.
     async def raising(scope: Any, receive: Any, send: Any) -> None:
+        if started:
+            await send({"type": "http.response.start", "status": 200, "headers": []})
         raise RuntimeError("boom")
 
     async def receive() -> Any:
         return {}
 
+    sent: list[Any] = []
+
     async def send(message: Any) -> None:
-        return None
+        sent.append(message)
 
     wrapped = app_module.ServerErrorLogger(raising)
-    with caplog.at_level(logging.ERROR, logger="catalog_explorer.app"), pytest.raises(RuntimeError):
+    with caplog.at_level(logging.ERROR, logger="catalog_explorer.app"):
         await wrapped({"type": "http", "method": "GET", "path": "/library"}, receive, send)
     errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert errors == ["unhandled exception on GET /library"]
+    statuses = [m["status"] for m in sent if m["type"] == "http.response.start"]
+    assert statuses == ([200] if started else [500])
 
 
 async def test_a_bad_query_is_the_djs_error_not_ours(root: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -190,3 +191,25 @@ def test_precomputed_inspection_data_is_used_when_bundled(root: Path) -> None:
 
 def test_without_inspection_data_datasette_computes_it(root: Path) -> None:
     assert app_module.build_datasette(root).inspect_data is None
+
+
+async def test_healthz_reports_the_deployed_commit(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The deploy workflow compares this with main's head, before deploying and while waiting for the new code.
+    monkeypatch.setenv("DEPLOYED_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+    async with client(app_module.create_app()) as c:
+        response = await c.get("/healthz")
+    assert response.json()["commit"] == "0123456789abcdef0123456789abcdef01234567"
+
+
+async def test_static_files_are_cached_by_the_browser(root: Path) -> None:
+    # Each one would otherwise be its own Lambda invocation on every page view. They change only with a deploy.
+    async with client(app_module.create_app()) as c:
+        response = await c.get("/-/static/app.css", headers=AUTH)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, max-age=86400"
+
+
+async def test_pages_are_not_marked_cacheable(root: Path) -> None:
+    async with client(app_module.create_app()) as c:
+        response = await c.get("/library", headers=AUTH)
+    assert response.headers.get("cache-control") != "private, max-age=86400"

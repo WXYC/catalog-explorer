@@ -88,4 +88,4 @@ async def test_writes_are_refused(served: Any, sql: str) -> None:
 async def test_healthz_reports_the_served_version(served: Any) -> None:
     async with client(served) as c:
         response = await c.get("/healthz")
-    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z"}
+    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z", "commit": "unknown"}

@@ -34,3 +34,9 @@ def load_template(path: Path) -> dict[str, Any]:
     loaded = yaml.load(path.read_text(), Loader=CfnLoader)  # noqa: S506 - SafeLoader subclass
     assert isinstance(loaded, dict)
     return loaded
+
+
+def of_type(template: dict[str, Any], kind: str) -> dict[str, Any]:
+    """Return all ``Resources`` entries in ``template`` whose ``Type`` equals ``kind``."""
+    resources: dict[str, Any] = template["Resources"]
+    return {name: r for name, r in resources.items() if r["Type"] == kind}

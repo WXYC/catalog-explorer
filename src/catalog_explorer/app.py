@@ -114,8 +114,9 @@ def gate_settings() -> tuple[AccessVerifier | None, str]:
 class ServerErrorLogger:
     """Log every 5xx response and unhandled exception from Datasette as ERROR, with the path but not the query string.
 
-    Datasette turns an unhandled exception into a 500 page and prints the traceback without a log record, so without
-    this layer no server error would reach PostHog.
+    Datasette turns most exceptions into a 500 page and prints the traceback without a log record, so without this
+    layer no server error would reach PostHog. An exception that does escape Datasette is logged and answered with a
+    500 here, not re-raised, so the host (uvicorn, Mangum) never logs the same failure a second time.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -127,16 +128,52 @@ class ServerErrorLogger:
             return
         where = f"{scope.get('method', '?')} {scope.get('path', '?')}"
 
+        started = False
+
         async def watching_send(message: dict[str, Any]) -> None:
-            if message.get("type") == "http.response.start" and (status := int(message.get("status", 200))) >= 500:
-                log.error("server error %s on %s", status, where)
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+                if (status := int(message.get("status", 200))) >= 500:
+                    log.error("server error %s on %s", status, where)
             await send(message)
 
         try:
             await self._app(scope, receive, watching_send)
         except Exception:
             log.exception("unhandled exception on %s", where)
-            raise
+            if not started:  # once headers are out, the only answer left is to end the response, which returning does
+                await send(
+                    {"type": "http.response.start", "status": 500, "headers": [(b"content-type", b"text/plain")]}
+                )
+                await send({"type": "http.response.body", "body": b"Internal Server Error"})
+
+
+STATIC_PREFIX = "/-/static"
+STATIC_CACHE_CONTROL = (b"cache-control", b"private, max-age=86400")
+
+
+def cache_static_files(app: ASGIApp) -> ASGIApp:
+    """Let browsers keep Datasette's static files for a day; Datasette 0.65 sends them with no caching headers.
+
+    On Lambda each file is its own invocation, so without this every page view costs about eight. The files change only
+    with a deploy, and ``private`` keeps shared caches out of it, since Cloudflare Access gates every response.
+    """
+
+    async def caching(scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http" or not scope.get("path", "").startswith(STATIC_PREFIX):
+            await app(scope, receive, send)
+            return
+
+        async def with_cache_header(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start" and message.get("status") == 200:
+                headers = [h for h in message.get("headers", []) if h[0].lower() != b"cache-control"]
+                message = {**message, "headers": [*headers, STATIC_CACHE_CONTROL]}
+            await send(message)
+
+        await app(scope, receive, with_cache_header)
+
+    return caching
 
 
 def build_datasette(root: Path) -> Datasette:
@@ -157,10 +194,16 @@ def create_app() -> ASGIApp:
     """The served app: the Access gate outermost, then the server-error logger, then Datasette.
 
     The logger wraps Datasette only. The gate logs its own refusals and 503s, so none of them is logged twice.
+    ``/healthz`` also reports ``DEPLOYED_COMMIT``, which the deploy workflow compares with main's head.
     """
     verifier, version = gate_settings()
     ds = build_datasette(resolve_root())
-    return AccessGate(ServerErrorLogger(ds.app()), verifier=verifier, library_version=version)
+    return AccessGate(
+        ServerErrorLogger(cache_static_files(ds.app())),
+        verifier=verifier,
+        library_version=version,
+        commit=os.environ.get("DEPLOYED_COMMIT", "unknown"),
+    )
 
 
 def __getattr__(name: str) -> Any:

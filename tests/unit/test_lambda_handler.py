@@ -1,39 +1,34 @@
-"""The Lambda entry point: API Gateway HTTP API (payload v2) events through Mangum to the gated app."""
+"""The Lambda entry point and adapter: API Gateway HTTP API (payload v2) events through Mangum to the gated app."""
 
 import base64
 import importlib
 import json
 import logging
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from support_cf_access import AUD, SALT, TEAM, StubJWKClient, make_token
-from tests_fixtures import make_library_db
+from support_app import install_app_root
+from support_cf_access import make_token
 
 from catalog_explorer import app as app_module
-from catalog_explorer import lambda_handler
-from catalog_explorer.access import AccessVerifier
+from catalog_explorer import lambda_adapter
+from catalog_explorer.lambda_adapter import LambdaHandler, make_handler
 
 
 @pytest.fixture
 def bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    make_library_db(tmp_path / "library.db", rows=3)
-    (tmp_path / "library.version").write_text("2026-12-02T01:35:50Z\n")
-    (tmp_path / "metadata.yaml").write_text("title: test\n")
-    monkeypatch.delenv("CATALOG_EXPLORER_ROOT", raising=False)
-    monkeypatch.setenv("LAMBDA_TASK_ROOT", str(tmp_path))
-    monkeypatch.setenv("CF_ACCESS_TEAM_DOMAIN", TEAM)
-    monkeypatch.setenv("CF_ACCESS_AUD", AUD)
-    monkeypatch.setenv("QUERY_LOG_SALT", SALT.decode())
-    monkeypatch.setattr(app_module, "_init_logging", lambda: None)
-    monkeypatch.setattr(app_module, "make_verifier", lambda config: AccessVerifier(config, jwks_client=StubJWKClient()))
+    install_app_root(tmp_path, monkeypatch, via="LAMBDA_TASK_ROOT", version="2026-12-02T01:35:50Z")
     app_module.gate_settings.cache_clear()
-    lambda_handler.reset()
     yield tmp_path
-    lambda_handler.reset()
     app_module.gate_settings.cache_clear()
+
+
+@pytest.fixture
+def handler(bundle: Path) -> LambdaHandler:
+    return make_handler()
 
 
 class Context:
@@ -74,19 +69,23 @@ def body(response: dict[str, Any]) -> str:
     return base64.b64decode(raw).decode() if response.get("isBase64Encoded") else str(raw)
 
 
-def test_healthz_reports_the_version_in_the_bundle(bundle: Path) -> None:
-    response = lambda_handler.handler(http_event("/healthz"), Context())
+def test_healthz_reports_the_version_and_commit_in_the_bundle(handler: LambdaHandler) -> None:
+    response = handler(http_event("/healthz"), Context())
     assert response["statusCode"] == 200
-    assert json.loads(body(response)) == {"ok": True, "library_version": "2026-12-02T01:35:50Z"}
+    assert json.loads(body(response)) == {
+        "ok": True,
+        "library_version": "2026-12-02T01:35:50Z",
+        "commit": "unknown",
+    }
 
 
 @pytest.mark.parametrize("path", ["/", "/library", "/-/static/app.css"])
-def test_every_other_route_needs_an_access_assertion(bundle: Path, path: str) -> None:
-    assert lambda_handler.handler(http_event(path), Context())["statusCode"] == 403
+def test_every_other_route_needs_an_access_assertion(handler: LambdaHandler, path: str) -> None:
+    assert handler(http_event(path), Context())["statusCode"] == 403
 
 
-def test_an_authorized_query_runs(bundle: Path) -> None:
-    response = lambda_handler.handler(
+def test_an_authorized_query_runs(handler: LambdaHandler) -> None:
+    response = handler(
         http_event(
             "/library.json",
             query="sql=select+artist+from+library+where+title%3D%27DOGA%27&_shape=array",
@@ -98,46 +97,34 @@ def test_an_authorized_query_runs(bundle: Path) -> None:
     assert json.loads(body(response)) == [{"artist": "Juana Molina"}]
 
 
-def test_queued_errors_are_flushed_after_every_invocation(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_queued_errors_are_flushed_after_every_invocation(
+    handler: LambdaHandler, monkeypatch: pytest.MonkeyPatch
+) -> None:
     flushes: list[str] = []
     monkeypatch.setattr(app_module, "flush_logs", lambda: flushes.append("flush"))
-    lambda_handler.handler(http_event("/healthz"), Context())
-    lambda_handler.handler(http_event("/"), Context())
+    handler(http_event("/healthz"), Context())
+    handler(http_event("/"), Context())
     assert flushes == ["flush", "flush"]
 
 
-def test_errors_are_flushed_even_when_the_invocation_fails(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_errors_are_flushed_even_when_the_invocation_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     flushes: list[str] = []
     monkeypatch.setattr(app_module, "flush_logs", lambda: flushes.append("flush"))
 
     def broken(event: Any, context: Any) -> Any:
         raise RuntimeError("adapter failed")
 
-    monkeypatch.setattr(lambda_handler, "_adapter", lambda: broken)
+    monkeypatch.setattr(lambda_adapter, "Mangum", lambda app, lifespan: broken)
+    failing_handler = make_handler(asgi_app=object())
     with pytest.raises(RuntimeError):
-        lambda_handler.handler(http_event("/healthz"), Context())
+        failing_handler(http_event("/healthz"), Context())
     assert flushes == ["flush"]
-
-
-def test_the_app_is_built_once_per_execution_environment(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    builds: list[str] = []
-    real = app_module.create_app
-
-    def counting() -> Any:
-        builds.append("build")
-        return real()
-
-    monkeypatch.setattr(app_module, "create_app", counting)
-    lambda_handler.handler(http_event("/healthz"), Context())
-    lambda_handler.handler(http_event("/healthz"), Context())
-    assert builds == ["build"]
 
 
 def test_an_exception_in_the_app_is_reported_once(
     bundle: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # ServerErrorLogger logs it; Mangum must not log it again, or one failure spends both of the environment's
-    # PostHog events.
+    # ServerErrorLogger logs it and answers 500 without re-raising, so Mangum does not log a second ERROR.
     class Exploding:
         def app(self) -> Any:
             async def raising(scope: Any, receive: Any, send: Any) -> None:
@@ -146,16 +133,27 @@ def test_an_exception_in_the_app_is_reported_once(
             return raising
 
     monkeypatch.setattr(app_module, "build_datasette", lambda root: Exploding())
+    handler = make_handler()
     with caplog.at_level(logging.ERROR):
-        response = lambda_handler.handler(
-            http_event("/library", headers={"cf-access-jwt-assertion": make_token()}), Context()
-        )
+        response = handler(http_event("/library", headers={"cf-access-jwt-assertion": make_token()}), Context())
     assert response["statusCode"] == 500
     assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
 
 
-def test_on_lambda_the_app_is_built_during_init(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Building it in the init phase keeps Datasette's startup out of the first DJ request's 10 s budget.
+def test_an_exception_outside_the_app_is_still_logged_by_mangum(caplog: pytest.LogCaptureFixture) -> None:
+    # Mangum's error logger is not silenced, so a failure in the Access gate still reaches the logs.
+    async def broken_gate(scope: Any, receive: Any, send: Any) -> None:
+        raise RuntimeError("gate boom")
+
+    handler = make_handler(asgi_app=broken_gate)
+    with caplog.at_level(logging.ERROR):
+        response = handler(http_event("/library"), Context())
+    assert response["statusCode"] == 500
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+
+
+def test_importing_the_entry_point_builds_the_app_once(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Building at import keeps Datasette's startup in Lambda's init phase, out of the first DJ request's 10 s budget.
     builds: list[str] = []
     real = app_module.create_app
 
@@ -164,14 +162,9 @@ def test_on_lambda_the_app_is_built_during_init(bundle: Path, monkeypatch: pytes
         return real()
 
     monkeypatch.setattr(app_module, "create_app", counting_create_app)
-    monkeypatch.setenv("AWS_LAMBDA_FUNCTION_NAME", "catalog-explorer")
-    importlib.reload(lambda_handler)
+    monkeypatch.delitem(sys.modules, "catalog_explorer.lambda_handler", raising=False)
+    entry_point = importlib.import_module("catalog_explorer.lambda_handler")
     assert builds == ["build"]
-    lambda_handler.handler(http_event("/healthz"), Context())
+    entry_point.handler(http_event("/healthz"), Context())
+    entry_point.handler(http_event("/healthz"), Context())
     assert builds == ["build"]
-
-
-def test_off_lambda_importing_the_handler_builds_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("AWS_LAMBDA_FUNCTION_NAME", raising=False)
-    monkeypatch.setattr(app_module, "create_app", lambda: pytest.fail("built at import"))
-    importlib.reload(lambda_handler)

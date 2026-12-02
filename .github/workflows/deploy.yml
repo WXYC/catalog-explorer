@@ -4,9 +4,13 @@ name: Deploy
 #
 # discogs-etl's daily library sync replaces the `library.db` asset on the public `streaming-data-v1` release of
 # WXYC/library-metadata-lookup (cron `0 12 * * *`, which GitHub starts anywhere from about 13:00 to 17:30 PT). The
-# catalog ships inside the Lambda bundle, so a deploy is how new data arrives. Every 4 hours this compares the asset's
-# `updated_at` with the version /healthz reports and redeploys only when they differ; a push to main or a forced
-# dispatch always deploys. The deploy role and its trust are bootstrap/deploy-role.yaml.
+# catalog ships inside the Lambda bundle, so a deploy is how new data arrives. Every run deploys when the published
+# asset differs from what /healthz serves, when main's commit differs from the one the function was deployed from
+# (so a push whose own run was cancelled in the queue is still deployed by the next run), or when forced.
+#
+# Jobs: decide -> test -> deploy, with freshness beside them and notify after all of them, so a failing test or
+# deploy still reaches Slack and a stale asset is reported even when nothing deploys. The deploy role and its trust
+# are bootstrap/deploy-role.yaml.
 
 on:
   schedule:
@@ -16,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Deploy even if the served version already matches the published one
+        description: Deploy even if the served version and the deployed commit already match
         type: boolean
         default: false
 
@@ -25,41 +29,38 @@ permissions:
   # Mints the GitHub OIDC token that configure-aws-credentials exchanges for the deploy role.
   id-token: write
 
-concurrency:
-  # A scheduled run and a push never deploy the stack at the same time.
-  group: deploy-production
-  cancel-in-progress: false
-
 env:
   SITE: https://catalog.wxyc.org
-  # Alarm when the published asset is older than this: the daily sync has stopped publishing.
-  MAX_ASSET_AGE_HOURS: 36
+  FUNCTION_NAME: catalog-explorer
 
 jobs:
-  test:
-    uses: ./.github/workflows/ci.yml
-
-  deploy:
-    needs: test
+  decide:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
+    outputs:
+      deploy: ${{ steps.decide.outputs.deploy }}
+      published: ${{ steps.published.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-
       - name: Read the published library.db version
         id: published
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(gh api repos/WXYC/library-metadata-lookup/releases/tags/streaming-data-v1 \
-            --jq '.assets[] | select(.name == "library.db") | .updated_at')
-          if [ -z "$version" ]; then
-            echo "::error::The streaming-data-v1 release has no library.db asset"
-            exit 1
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Published: $version"
+          # The asset is briefly absent while discogs-etl's `gh release upload --clobber` replaces it.
+          for attempt in 1 2 3 4 5 6; do
+            version=$(gh api repos/WXYC/library-metadata-lookup/releases/tags/streaming-data-v1 \
+              --jq '.assets[] | select(.name == "library.db") | .updated_at' || true)
+            if [ -n "$version" ]; then
+              echo "version=$version" >> "$GITHUB_OUTPUT"
+              echo "Published: $version"
+              exit 0
+            fi
+            echo "No library.db asset yet (attempt $attempt/6); retrying in 30s"
+            sleep 30
+          done
+          echo "::error::The streaming-data-v1 release has had no library.db asset for 3 minutes"
+          exit 1
 
       - name: Read the served version
         id: served
@@ -76,6 +77,19 @@ jobs:
           echo "version=$served" >> "$GITHUB_OUTPUT"
           echo "Served: $served"
 
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+      - name: Read the deployed commit
+        id: deployed
+        run: |
+          commit=$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" \
+            --query 'Environment.Variables.DEPLOYED_COMMIT' --output text 2>/dev/null) || commit="none"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Deployed commit: $commit"
+
       - name: Decide whether to deploy
         id: decide
         env:
@@ -83,40 +97,77 @@ jobs:
           FORCE: ${{ inputs.force }}
           PUBLISHED: ${{ steps.published.outputs.version }}
           SERVED: ${{ steps.served.outputs.version }}
+          DEPLOYED: ${{ steps.deployed.outputs.commit }}
         run: |
-          if [ "$EVENT" = "push" ] || [ "$FORCE" = "true" ] || [ "$PUBLISHED" != "$SERVED" ]; then
+          if [ "$FORCE" = "true" ] || [ "$PUBLISHED" != "$SERVED" ] || [ "$DEPLOYED" != "$GITHUB_SHA" ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"
-            echo "Deploying ($EVENT; published=$PUBLISHED served=$SERVED force=$FORCE)"
+            echo "Deploying ($EVENT; published=$PUBLISHED served=$SERVED deployed=$DEPLOYED head=$GITHUB_SHA force=$FORCE)"
           else
             echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "Already serving $SERVED; nothing to do"
+            echo "Already serving $SERVED from $DEPLOYED; nothing to do"
           fi
 
+  freshness:
+    needs: decide
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # The daily sync has stopped publishing when the asset is older than this.
+      MAX_ASSET_AGE_HOURS: 36
+      PUBLISHED: ${{ needs.decide.outputs.published }}
+    steps:
+      - name: Check the published asset is fresh
+        run: |
+          age_hours=$(( ( $(date -u +%s) - $(date -u -d "$PUBLISHED" +%s) ) / 3600 ))
+          echo "Published asset is ${age_hours}h old"
+          if [ "$age_hours" -gt "$MAX_ASSET_AGE_HOURS" ]; then
+            echo "::error::library.db was last published ${age_hours}h ago (limit ${MAX_ASSET_AGE_HOURS}h). The daily library sync in WXYC/discogs-etl has stopped publishing, so the explorer is serving stale data."
+            exit 1
+          fi
+
+  test:
+    needs: decide
+    if: needs.decide.outputs.deploy == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: [decide, test]
+    if: needs.decide.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Only one deploy of the stack at a time. A run that is cancelled while waiting here is harmless: the next run
+    # sees that the function's DEPLOYED_COMMIT is not main's head and deploys it.
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
       # A pip-equipped python3.12 on PATH for SAM's PythonPipBuilder (setup-uv's python-version only sets UV_PYTHON).
       - uses: actions/setup-python@v5
-        if: steps.decide.outputs.deploy == 'true'
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@v6
-        if: steps.decide.outputs.deploy == 'true'
       - uses: aws-actions/setup-sam@v3
-        if: steps.decide.outputs.deploy == 'true'
         with:
           use-installer: true
       - uses: aws-actions/configure-aws-credentials@v6
-        if: steps.decide.outputs.deploy == 'true'
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
 
       - name: Build the bundle
-        if: steps.decide.outputs.deploy == 'true'
+        env:
+          # The release lookup in the fetch is authenticated, so it never hits the anonymous per-IP rate limit.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           uv sync --frozen
           scripts/build_bundle.sh
+          if [ ! -s build/library.db ] || [ ! -s build/inspect-data.json ]; then
+            echo "::error::build/ has no catalog; refusing to deploy a bundle that would fail every request"
+            exit 1
+          fi
 
       - name: SAM build and deploy
-        if: steps.decide.outputs.deploy == 'true'
         env:
           SAM_S3_BUCKET: ${{ vars.SAM_S3_BUCKET || 'aws-sam-cli-managed-default-samclisourcebucket-v0kc5deo10yi' }}
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
@@ -136,6 +187,7 @@ jobs:
             "CfAccessAud=$CF_ACCESS_AUD"
             "AlertEmail=$ALERT_EMAIL"
             "QueryLogSalt=$QUERY_LOG_SALT"
+            "DeployedCommit=$GITHUB_SHA"
           )
           # `sam deploy` rejects an empty shorthand value, so an unset key is omitted rather than passed empty.
           # On an update, CloudFormation then keeps the previous value.
@@ -148,11 +200,10 @@ jobs:
             --s3-bucket "$SAM_S3_BUCKET" --parameter-overrides "${overrides[@]}"
 
       - name: Wait for the new version to be served
-        if: steps.decide.outputs.deploy == 'true'
         env:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
-          PUBLISHED: ${{ steps.published.outputs.version }}
+          PUBLISHED: ${{ needs.decide.outputs.published }}
         run: |
           # The asset can be replaced between reading its version and the bundle's fetch, so accept any version
           # at least as new as the one read above (ISO-8601 UTC timestamps sort as strings).
@@ -172,20 +223,15 @@ jobs:
           echo "::error::catalog.wxyc.org did not serve $PUBLISHED within 5 minutes of the deploy"
           exit 1
 
-      - name: Check the published asset is fresh
-        env:
-          PUBLISHED: ${{ steps.published.outputs.version }}
-        run: |
-          age_hours=$(( ( $(date -u +%s) - $(date -u -d "$PUBLISHED" +%s) ) / 3600 ))
-          echo "Published asset is ${age_hours}h old"
-          if [ "$age_hours" -gt "$MAX_ASSET_AGE_HOURS" ]; then
-            echo "::error::library.db was last published ${age_hours}h ago (limit ${MAX_ASSET_AGE_HOURS}h). The daily library sync in WXYC/discogs-etl has stopped publishing, so the explorer is serving stale data."
-            exit 1
-          fi
-
-      # Copied from WXYC/discogs-etl sync-library.yml's "Notify Slack on failure" step.
-      - name: Notify Slack on failure
-        if: failure()
+  # Copied from WXYC/discogs-etl sync-library.yml's "Notify Slack on failure" step, as its own job so that a failure
+  # in any job (including the tests, which skip the deploy) still reaches Slack.
+  notify:
+    needs: [decide, freshness, test, deploy]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Notify Slack
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_MONITORING_WEBHOOK }}
           RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
@@ -194,7 +240,6 @@ jobs:
             echo "::error::SLACK_MONITORING_WEBHOOK is not set in repo secrets, so this failure posted no Slack alert. Failing this step so the run stays red."
             exit 1
           fi
-          curl -s -X POST "$SLACK_WEBHOOK_URL" \
+          curl -sf -X POST "$SLACK_WEBHOOK_URL" \
             -H "Content-Type: application/json" \
-            -d "{\"text\":\":warning: *Catalog explorer deploy failed*\ncatalog.wxyc.org keeps serving its current version until this is fixed.\nRun: $RUN_URL\"}" \
-            || true
+            -d "{\"text\":\":warning: *Catalog explorer deploy run failed*\ncatalog.wxyc.org keeps serving its current version until this is fixed.\nRun: $RUN_URL\"}"

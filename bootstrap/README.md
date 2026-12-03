@@ -4,7 +4,7 @@
 
 ## What the role can and cannot do
 
-- **Trust:** only `repo:WXYC/catalog-explorer:ref:refs/heads/main`, by exact match (`StringEquals`). No other branch, tag or fork PR can assume it.
+- **Trust:** only `repo:WXYC@10575349/catalog-explorer@1479777023:ref:refs/heads/main`, by exact match (`StringEquals`), matching GitHub's immutable OIDC subject claim on this repository. No other branch, tag, fork PR, or renamed repo can assume it.
 - **Grants:** CloudFormation on `stack/catalog-explorer/*` plus change sets and the SAM transform; the SAM managed bucket; `lambda:*`, alarms, logs and SNS on `catalog-explorer*` names; HTTP APIs; and the API mappings of `catalog.wxyc.org`.
   - The HTTP API grant (`/apis/*`) is **account-wide over HTTP APIs**. An API's id is generated at creation, so there is no tighter ARN. Tag conditions (`aws:ResourceTag`) could narrow it, but whether every call SAM makes carries the tag is unverified, so that is left until a working deploy can prove it.
 - **Certificate and domain** are retained if the stack is deleted or a change would replace them, because a new domain breaks the Cloudflare CNAME.

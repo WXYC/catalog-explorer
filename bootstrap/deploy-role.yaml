@@ -138,7 +138,16 @@ Resources:
                 # conditions is possible but unverified for every call SAM makes; it is deliberately left for after
                 # the first deploy proves the unconditioned grant (see bootstrap/README.md).
                 Effect: Allow
-                Action: [apigateway:GET, apigateway:POST, apigateway:PUT, apigateway:PATCH, apigateway:DELETE]
+                Action:
+                  [
+                    apigateway:GET,
+                    apigateway:POST,
+                    apigateway:PUT,
+                    apigateway:PATCH,
+                    apigateway:DELETE,
+                    apigateway:TagResource,
+                    apigateway:UntagResource,
+                  ]
                 Resource:
                   - !Sub arn:aws:apigateway:${AWS::Region}::/apis
                   - !Sub arn:aws:apigateway:${AWS::Region}::/apis/*

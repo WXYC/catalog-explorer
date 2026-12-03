@@ -12,7 +12,7 @@ FUNCTION = RESOURCES["CatalogExplorerFunction"]["Properties"]
 
 
 def test_function_shape() -> None:
-    assert FUNCTION["FunctionName"] == "catalog-explorer"
+    assert "FunctionName" not in FUNCTION  # generated catalog-explorer-* name allows zero-downtime replacement
     assert FUNCTION["PackageType"] == "Image"
     assert FUNCTION["Architectures"] == ["x86_64"]
     assert FUNCTION["MemorySize"] == 1536
@@ -104,9 +104,9 @@ def test_every_named_resource_is_inside_the_deploy_roles_prefix() -> None:
     named = {
         logical_id: r["Properties"][NAME_PROPERTIES[r["Type"]]]
         for logical_id, r in RESOURCES.items()
-        if r["Type"] in NAME_PROPERTIES
+        if r["Type"] in NAME_PROPERTIES and NAME_PROPERTIES[r["Type"]] in r["Properties"]
     }
-    assert len(named) == 5
+    assert len(named) == 4
     for logical_id, name in named.items():
         assert name.removeprefix("/aws/lambda/").startswith("catalog-explorer"), logical_id
 

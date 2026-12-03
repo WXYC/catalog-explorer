@@ -46,7 +46,8 @@ Resources:
       Dockerfile: Dockerfile
       DockerContext: .
     Properties:
-      FunctionName: catalog-explorer
+      # No explicit FunctionName: lets CloudFormation do zero-downtime replacement (e.g. Zip -> Image) while still
+      # generating catalog-explorer-CatalogExplorerFunction-* inside the deploy role's function:catalog-explorer* scope.
       Description: Datasette over WXYC library.db and flowsheet.db, behind the Cloudflare Access origin check.
       PackageType: Image
       Architectures:

@@ -140,6 +140,26 @@ def test_an_exception_in_the_app_is_reported_once(
     assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
 
 
+def test_a_mid_response_exception_completes_mangum_cleanly(
+    bundle: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Even when headers were already sent, ServerErrorLogger closes the ASGI body so Mangum does not crash.
+    class HalfwayExploding:
+        def app(self) -> Any:
+            async def raising(scope: Any, receive: Any, send: Any) -> None:
+                await send({"type": "http.response.start", "status": 200, "headers": []})
+                raise RuntimeError("mid-stream boom")
+
+            return raising
+
+    monkeypatch.setattr(app_module, "build_datasette", lambda root: HalfwayExploding())
+    handler = make_handler()
+    with caplog.at_level(logging.ERROR):
+        response = handler(http_event("/library", headers={"cf-access-jwt-assertion": make_token()}), Context())
+    assert response["statusCode"] == 200
+    assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+
+
 def test_an_exception_outside_the_app_is_still_logged_by_mangum(caplog: pytest.LogCaptureFixture) -> None:
     # Mangum's error logger is not silenced, so a failure in the Access gate still reaches the logs.
     async def broken_gate(scope: Any, receive: Any, send: Any) -> None:

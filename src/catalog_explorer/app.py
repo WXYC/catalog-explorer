@@ -129,24 +129,31 @@ class ServerErrorLogger:
         where = f"{scope.get('method', '?')} {scope.get('path', '?')}"
 
         started = False
+        finished = False
 
         async def watching_send(message: dict[str, Any]) -> None:
-            nonlocal started
-            if message.get("type") == "http.response.start":
+            nonlocal started, finished
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
                 started = True
                 if (status := int(message.get("status", 200))) >= 500:
                     log.error("server error %s on %s", status, where)
+            elif msg_type == "http.response.body" and not message.get("more_body", False):
+                finished = True
             await send(message)
 
         try:
             await self._app(scope, receive, watching_send)
         except Exception:
             log.exception("unhandled exception on %s", where)
-            if not started:  # once headers are out, the only answer left is to end the response, which returning does
+            if not started:
                 await send(
                     {"type": "http.response.start", "status": 500, "headers": [(b"content-type", b"text/plain")]}
                 )
                 await send({"type": "http.response.body", "body": b"Internal Server Error"})
+            elif not finished:
+                # Headers are already out; end the ASGI HTTP cycle cleanly so Mangum does not crash without a body.
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
 
 
 STATIC_PREFIX = "/-/static"

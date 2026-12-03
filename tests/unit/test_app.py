@@ -139,6 +139,8 @@ async def test_an_exception_from_the_app_is_logged_once_and_answered(
     assert errors == ["unhandled exception on GET /library"]
     statuses = [m["status"] for m in sent if m["type"] == "http.response.start"]
     assert statuses == ([200] if started else [500])
+    bodies = [m for m in sent if m["type"] == "http.response.body"]
+    assert bodies and not bodies[-1].get("more_body", False)
 
 
 async def test_a_bad_query_is_the_djs_error_not_ours(root: Path, caplog: pytest.LogCaptureFixture) -> None:

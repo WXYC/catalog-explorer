@@ -80,6 +80,19 @@ Resources:
       RepositoryName: catalog-explorer
       ImageScanningConfiguration:
         ScanOnPush: true
+      RepositoryPolicyText:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LambdaPull
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:catalog-explorer*
       LifecyclePolicy:
         LifecyclePolicyText: |
           {
@@ -158,7 +171,6 @@ Resources:
                     ecr:ListImages,
                     ecr:PutImage,
                     ecr:UploadLayerPart,
-                    ecr:SetRepositoryPolicy,
                     ecr:GetRepositoryPolicy,
                   ]
                 Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/catalog-explorer

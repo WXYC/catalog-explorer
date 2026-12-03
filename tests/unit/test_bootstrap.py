@@ -12,7 +12,7 @@ TEMPLATE = load_template(Path(__file__).parents[2] / "bootstrap" / "deploy-role.
 RESOURCES: dict[str, Any] = TEMPLATE["Resources"]
 ROLE = RESOURCES["DeployRole"]["Properties"]
 STATEMENTS: list[dict[str, Any]] = [s for p in ROLE["Policies"] for s in p["PolicyDocument"]["Statement"]]
-UNSCOPABLE_READS = {"cloudformation:ListStacks", "cloudformation:ValidateTemplate"}
+UNSCOPABLE_READS = {"cloudformation:ListStacks", "cloudformation:ValidateTemplate", "logs:DescribeLogGroups"}
 """Actions IAM cannot scope to a resource, so they are granted on ``*``; nothing else may be."""
 ACCOUNT = "203767826763"
 SUBSTITUTIONS = {

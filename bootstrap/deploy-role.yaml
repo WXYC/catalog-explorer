@@ -97,9 +97,10 @@ Resources:
                   # DescribeChangeSet/ExecuteChangeSet authorize against the changeSet ARN, which cannot be
                   # scoped to a stack. Change sets are ephemeral deploy artifacts.
                   - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*
-              - Sid: CfnListDescribe
+              - Sid: UnscopableReads
+                # Actions IAM cannot scope to a resource ARN (no supported resource types).
                 Effect: Allow
-                Action: [cloudformation:ListStacks, cloudformation:ValidateTemplate]
+                Action: [cloudformation:ListStacks, cloudformation:ValidateTemplate, logs:DescribeLogGroups]
                 Resource: '*'
               - Sid: SamTransform
                 Effect: Allow
@@ -164,7 +165,6 @@ Resources:
                     logs:DeleteLogGroup,
                     logs:PutRetentionPolicy,
                     logs:DeleteRetentionPolicy,
-                    logs:DescribeLogGroups,
                     logs:TagResource,
                     logs:UntagResource,
                     logs:ListTagsForResource,

@@ -37,16 +37,21 @@ find build -name '__pycache__' -type d -prune -exec rm -rf {} +
 cp metadata.yaml build/
 
 if [[ "${SKIP_FETCH:-}" == "1" ]]; then
-  log "SKIP_FETCH=1: not fetching library.db; this bundle cannot be deployed"
+  log "SKIP_FETCH=1: not fetching library.db or flowsheet.db; this bundle cannot be deployed"
 else
   log "fetching and checking library.db"
   uv run --no-sync python -m catalog_explorer.fetch --dest-dir build
   log "library.version: $(cat build/library.version)"
+
+  log "fetching and building flowsheet.db from Backend-Service"
+  uv run --no-sync python -m catalog_explorer.fetch_flowsheet --dest-dir build
+  log "flowsheet.version: $(cat build/flowsheet.version)"
+
   log "precomputing Datasette's inspection data (hash, size, table counts)"
-  uv run --no-sync datasette inspect build/library.db --inspect-file build/inspect-data.json
-  for required in library.db library.version inspect-data.json; do
+  uv run --no-sync datasette inspect build/library.db build/flowsheet.db --inspect-file build/inspect-data.json
+  for required in library.db library.version flowsheet.db flowsheet.version inspect-data.json; do
     if [[ ! -s "build/$required" ]]; then
-      log "missing or empty required catalog artifact: build/$required"
+      log "missing or empty required artifact: build/$required"
       exit 1
     fi
   done

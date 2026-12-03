@@ -1,7 +1,7 @@
 title: WXYC Catalog Explorer
 description_html: |-
-  <p>Read-only SQL over the WXYC library catalog. The data is the public <code>library.db</code> that the daily library sync builds from Backend-Service's catalog export, refreshed here within a few hours of each sync. It holds catalog data only: no accounts, no flowsheet, no DJ activity.</p>
-  <p>Queries stop after 3 seconds and return at most 2,000 rows. Use <code>LIMIT</code> and the full-text index (<code>library_fts</code>) for big searches.</p>
+  <p>Read-only SQL over the WXYC library catalog (<code>library</code>) and full broadcast flowsheet archive (<code>flowsheet</code>), refreshed daily from Backend-Service and discogs-etl. Holds catalog and broadcast history only: no user accounts, emails, or legal names.</p>
+  <p>Queries stop after 3 seconds and return at most 2,000 rows. Use <code>LIMIT</code>, indexed columns (<code>add_time</code>, <code>artist_name</code>, <code>show_id</code>, <code>legacy_release_id</code>), and <code>library_fts</code> for big searches.</p>
 source: library.db, published by WXYC/discogs-etl's daily library sync
 source_url: https://github.com/WXYC/library-metadata-lookup/releases/tag/streaming-data-v1
 about: catalog-explorer
@@ -66,3 +66,65 @@ databases:
           where l.genre = :genre and s.library_id is null
           order by l.artist, l.title
           limit 500
+  flowsheet:
+    description: Full WXYC broadcast flowsheet archive (tracks, shows, specialty shows, and rotation history). Refreshed daily; PII-free.
+    tables:
+      flowsheet:
+        description: Every logged flowsheet entry (tracks, show markers, talksets, breakpoints, spotlights).
+        columns:
+          id: Flowsheet entry id.
+          show_id: Joins to shows.id.
+          album_id: Backend-Service library.id (nullable for free-text plays).
+          legacy_release_id: Matches library.db's library.id for legacy-linked plays.
+          rotation_id: Joins to rotation.id when played from rotation.
+          entry_type: track, show_start, show_end, dj_join, dj_leave, talkset, breakpoint, message, or spotlight.
+          dj_name: Public on-air DJ handle (scrubbed of legal names).
+          add_time: UTC ISO-8601 play timestamp (indexed).
+      shows:
+        description: Broadcast show sessions (PII-free; user IDs and legacy real-name fields omitted).
+        columns:
+          specialty_id: Joins to specialty_shows.id when the show is a specialty program.
+      specialty_shows:
+        description: Specialty program definitions (e.g. Backyard BBQ, New Music Show).
+      rotation:
+        description: Historical and current rotation entries (bins S, L, M, H).
+    queries:
+      recent_plays:
+        title: Most recent tracks played
+        description: Latest 100 tracks logged on the flowsheet.
+        sql: |-
+          select add_time, artist_name, track_title, album_title, record_label, dj_name, request_flag
+          from flowsheet
+          where entry_type = 'track'
+          order by add_time desc
+          limit 100
+      plays_by_artist:
+        title: Plays by an artist
+        description: Broadcast plays matching an artist name (use % wildcards, e.g. %Stereolab%).
+        sql: |-
+          select add_time, artist_name, track_title, album_title, record_label, dj_name, show_id
+          from flowsheet
+          where entry_type = 'track' and artist_name like :artist
+          order by add_time desc
+          limit 500
+      most_played_artists_since:
+        title: Most-played artists since a date
+        description: Top 100 artists by track play count on or after an ISO date (e.g. 2026-01-01).
+        sql: |-
+          select artist_name, count(*) as plays
+          from flowsheet
+          where entry_type = 'track' and add_time >= :since and artist_name is not null
+          group by artist_name
+          order by plays desc
+          limit 100
+      specialty_show_tracks:
+        title: Tracks played on a specialty show
+        description: Recent tracks from a specialty show by slug (check specialty_shows for slugs).
+        sql: |-
+          select f.add_time, f.artist_name, f.track_title, f.album_title, f.dj_name, s.show_name
+          from flowsheet f
+          join shows s on s.id = f.show_id
+          join specialty_shows sp on sp.id = s.specialty_id
+          where sp.slug = :slug and f.entry_type = 'track'
+          order by f.add_time desc
+          limit 200

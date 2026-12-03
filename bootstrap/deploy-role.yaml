@@ -71,6 +71,32 @@ Resources:
           EndpointType: REGIONAL
           SecurityPolicy: TLS_1_2
 
+  Repository:
+    Type: AWS::ECR::Repository
+    # Retained: deleting the repository would break the live container Lambda image reference.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      RepositoryName: catalog-explorer
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 3 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 3
+                },
+                "action": { "type": "expire" }
+              }
+            ]
+          }
+
   DeployRole:
     Type: AWS::IAM::Role
     Properties:
@@ -109,8 +135,33 @@ Resources:
               - Sid: UnscopableReads
                 # Actions IAM cannot scope to a resource ARN (no supported resource types).
                 Effect: Allow
-                Action: [cloudformation:ListStacks, cloudformation:ValidateTemplate, logs:DescribeLogGroups]
+                Action:
+                  [
+                    cloudformation:ListStacks,
+                    cloudformation:ValidateTemplate,
+                    logs:DescribeLogGroups,
+                    ecr:GetAuthorizationToken,
+                  ]
                 Resource: '*'
+              - Sid: EcrRepo
+                # Push/pull Lambda container images for this repo only; never other stacks' repositories.
+                Effect: Allow
+                Action:
+                  [
+                    ecr:BatchCheckLayerAvailability,
+                    ecr:BatchGetImage,
+                    ecr:CompleteLayerUpload,
+                    ecr:DescribeImages,
+                    ecr:DescribeRepositories,
+                    ecr:GetDownloadUrlForLayer,
+                    ecr:InitiateLayerUpload,
+                    ecr:ListImages,
+                    ecr:PutImage,
+                    ecr:UploadLayerPart,
+                    ecr:SetRepositoryPolicy,
+                    ecr:GetRepositoryPolicy,
+                  ]
+                Resource: !Sub arn:aws:ecr:${AWS::Region}:${AWS::AccountId}:repository/catalog-explorer
               - Sid: SamTransform
                 Effect: Allow
                 Action: cloudformation:CreateChangeSet
@@ -235,3 +286,6 @@ Outputs:
     Value: !GetAtt CustomDomain.RegionalDomainName
   CertificateArn:
     Value: !Ref Certificate
+  RepositoryUri:
+    Description: Set as the ECR_REPOSITORY_URI GitHub variable.
+    Value: !GetAtt Repository.RepositoryUri

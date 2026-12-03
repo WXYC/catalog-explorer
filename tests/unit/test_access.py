@@ -83,7 +83,12 @@ async def test_healthz_needs_no_assertion_and_returns_no_catalog_data() -> None:
     async with client_for(gate(verifier=UNCONFIGURED)) as client:
         response = await client.get("/healthz")
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z", "commit": "unknown"}
+    assert response.json() == {
+        "ok": True,
+        "library_version": "2026-12-01T01:35:50Z",
+        "flowsheet_version": "unknown",
+        "commit": "unknown",
+    }
 
 
 @pytest.mark.parametrize("path", ["/healthz/", "/healthz/../library", "/healthzx", "/library?x=/healthz"])

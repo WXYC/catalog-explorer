@@ -101,14 +101,19 @@ def flush_logs() -> None:
 
 
 @functools.cache
-def gate_settings() -> tuple[AccessVerifier | None, str]:
+def gate_settings() -> tuple[AccessVerifier | None, str, str]:
     """Set up logging and build the gate's verifier once per process, however many times the app is built."""
     _init_logging()
     config = AccessConfig.from_env(os.environ)
     verifier = make_verifier(config) if config else None
     if verifier is None:
         log.error("Cloudflare Access config is incomplete; refusing every request except GET /healthz")
-    return verifier, read_library_version(resolve_root() / "library.version")
+    root = resolve_root()
+    return (
+        verifier,
+        read_library_version(root / "library.version"),
+        read_library_version(root / "flowsheet.version"),
+    )
 
 
 class ServerErrorLogger:
@@ -184,31 +189,34 @@ def cache_static_files(app: ASGIApp) -> ASGIApp:
 
 
 def build_datasette(root: Path) -> Datasette:
-    """Datasette over ``root/library.db``, immutable, with ``root/metadata.yaml``, :data:`SETTINGS`, and
-    ``root/inspect-data.json`` when present."""
+    """Datasette over ``root/library.db`` (and ``root/flowsheet.db`` when present), immutable, with
+    ``root/metadata.yaml``, :data:`SETTINGS`, and ``root/inspect-data.json`` when present."""
     metadata_path = root / "metadata.yaml"
     metadata = yaml.safe_load(metadata_path.read_text()) if metadata_path.exists() else {}
-    # `datasette inspect` output, written into the Lambda bundle at build time: with it, Datasette reads the file's
-    # hash, size and table counts instead of hashing 30 MB and counting every table on each cold start.
+    # `datasette inspect` output, written into the Lambda image at build time: with it, Datasette reads each file's
+    # hash, size and table counts instead of hashing and counting every table on each cold start.
     inspect_path = root / "inspect-data.json"
     inspect_data = json.loads(inspect_path.read_text()) if inspect_path.exists() else None
-    return Datasette(
-        immutables=[str(root / "library.db")], metadata=metadata or {}, settings=SETTINGS, inspect_data=inspect_data
-    )
+    immutables = [str(root / "library.db")]
+    flowsheet_db = root / "flowsheet.db"
+    if flowsheet_db.exists():
+        immutables.append(str(flowsheet_db))
+    return Datasette(immutables=immutables, metadata=metadata or {}, settings=SETTINGS, inspect_data=inspect_data)
 
 
 def create_app() -> ASGIApp:
     """The served app: the Access gate outermost, then the server-error logger, then Datasette.
 
     The logger wraps Datasette only. The gate logs its own refusals and 503s, so none of them is logged twice.
-    ``/healthz`` also reports ``DEPLOYED_COMMIT``, which the deploy workflow compares with main's head.
+    ``/healthz`` also reports ``DEPLOYED_COMMIT`` and ``flowsheet_version``, which the deploy workflow checks.
     """
-    verifier, version = gate_settings()
+    verifier, library_version, flowsheet_version = gate_settings()
     ds = build_datasette(resolve_root())
     return AccessGate(
         ServerErrorLogger(cache_static_files(ds.app())),
         verifier=verifier,
-        library_version=version,
+        library_version=library_version,
+        flowsheet_version=flowsheet_version,
         commit=os.environ.get("DEPLOYED_COMMIT", "unknown"),
     )
 

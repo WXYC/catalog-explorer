@@ -42,15 +42,16 @@ Parameters:
 Resources:
   CatalogExplorerFunction:
     Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
     Properties:
       FunctionName: catalog-explorer
-      Description: Datasette over the public WXYC library.db, behind the Cloudflare Access origin check.
-      CodeUri: build/
-      Handler: catalog_explorer.lambda_handler.handler
-      Runtime: python3.12
+      Description: Datasette over WXYC library.db and flowsheet.db, behind the Cloudflare Access origin check.
+      PackageType: Image
       Architectures:
         - x86_64
-      MemorySize: 1024
+      MemorySize: 1536
       Timeout: 10
       # One Datasette page fetches ~7 static files in parallel over HTTP/2, and each is its own invocation, so a
       # lower cap would throttle a single DJ's page load. This caps cost and abuse, not the error budget. AWS keeps

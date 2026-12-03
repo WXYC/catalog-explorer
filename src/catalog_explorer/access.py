@@ -116,12 +116,20 @@ class AccessGate:
         *,
         verifier: AccessVerifier | None,
         library_version: str,
+        flowsheet_version: str = "unknown",
         commit: str = "unknown",
     ) -> None:
         """``verifier`` is ``None`` when the Access config is incomplete; every request but healthz is then refused."""
         self._app = app
         self._verifier = verifier
-        self._healthz_body = json.dumps({"ok": True, "library_version": library_version, "commit": commit}).encode()
+        self._healthz_body = json.dumps(
+            {
+                "ok": True,
+                "library_version": library_version,
+                "flowsheet_version": flowsheet_version,
+                "commit": commit,
+            }
+        ).encode()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":

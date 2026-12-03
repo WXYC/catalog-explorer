@@ -64,21 +64,23 @@ jobs:
           echo "::error::The streaming-data-v1 release has had no library.db asset for 3 minutes"
           exit 1
 
-      - name: Read the served version and commit
+      - name: Read the served versions and commit
         id: served
         env:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
-          if IFS=$'\t' read -r served deployed < <(scripts/read_healthz.sh "$SITE"); then
+          if IFS=$'\t' read -r served flowsheet_served deployed < <(scripts/read_healthz.sh "$SITE"); then
             :
           else
             served="unreachable"
+            flowsheet_served="unreachable"
             deployed="unreachable"
           fi
           echo "version=$served" >> "$GITHUB_OUTPUT"
+          echo "flowsheet_version=$flowsheet_served" >> "$GITHUB_OUTPUT"
           echo "commit=$deployed" >> "$GITHUB_OUTPUT"
-          echo "Served: $served (commit $deployed)"
+          echo "Served: library=$served flowsheet=$flowsheet_served commit=$deployed"
 
       - name: Decide whether to deploy
         id: decide
@@ -87,20 +89,31 @@ jobs:
           FORCE: ${{ inputs.force }}
           PUBLISHED: ${{ steps.published.outputs.version }}
           SERVED: ${{ steps.served.outputs.version }}
+          FLOWSHEET_SERVED: ${{ steps.served.outputs.flowsheet_version }}
           DEPLOYED: ${{ steps.served.outputs.commit }}
         run: |
           if [ "$DEPLOYED" != "$GITHUB_SHA" ]; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
           else
-            # Catalog-only deploy: this commit already passed CI when it was pushed.
+            # Data-only deploy: this commit already passed CI when it was pushed.
             echo "run_tests=false" >> "$GITHUB_OUTPUT"
           fi
-          if [ "$FORCE" = "true" ] || [ "$PUBLISHED" != "$SERVED" ] || [ "$DEPLOYED" != "$GITHUB_SHA" ]; then
+          flowsheet_stale="false"
+          if [ "$FLOWSHEET_SERVED" = "unknown" ] || [ "$FLOWSHEET_SERVED" = "unreachable" ]; then
+            flowsheet_stale="true"
+          else
+            fs_epoch=$(date -u -d "$FLOWSHEET_SERVED" +%s 2>/dev/null || echo 0)
+            age_hours=$(( ( $(date -u +%s) - fs_epoch ) / 3600 ))
+            if [ "$age_hours" -ge 24 ]; then
+              flowsheet_stale="true"
+            fi
+          fi
+          if [ "$FORCE" = "true" ] || [ "$PUBLISHED" != "$SERVED" ] || [ "$flowsheet_stale" = "true" ] || [ "$DEPLOYED" != "$GITHUB_SHA" ]; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"
-            echo "Deploying ($EVENT; published=$PUBLISHED served=$SERVED deployed=$DEPLOYED head=$GITHUB_SHA force=$FORCE)"
+            echo "Deploying ($EVENT; published=$PUBLISHED served=$SERVED flowsheet=$FLOWSHEET_SERVED stale=$flowsheet_stale deployed=$DEPLOYED head=$GITHUB_SHA force=$FORCE)"
           else
             echo "deploy=false" >> "$GITHUB_OUTPUT"
-            echo "Already serving $SERVED from $DEPLOYED; nothing to do"
+            echo "Already serving library=$SERVED flowsheet=$FLOWSHEET_SERVED commit=$DEPLOYED; nothing to do"
           fi
 
   freshness:
@@ -157,6 +170,9 @@ jobs:
         env:
           # The release lookup in the fetch is authenticated, so it never hits the anonymous per-IP rate limit.
           GITHUB_TOKEN: ${{ github.token }}
+          BACKEND_CATALOG_URL: ${{ vars.BACKEND_CATALOG_URL || 'https://api.wxyc.org' }}
+          BACKEND_CATALOG_EMAIL: ${{ secrets.BACKEND_CATALOG_EMAIL }}
+          BACKEND_CATALOG_PASSWORD: ${{ secrets.BACKEND_CATALOG_PASSWORD }}
         run: |
           uv sync --frozen
           env -u SKIP_FETCH scripts/build_bundle.sh
@@ -164,13 +180,14 @@ jobs:
       - name: SAM build and deploy
         env:
           SAM_S3_BUCKET: ${{ vars.SAM_S3_BUCKET }}
+          ECR_REPOSITORY_URI: ${{ vars.ECR_REPOSITORY_URI }}
           CF_ACCESS_TEAM_DOMAIN: ${{ vars.CF_ACCESS_TEAM_DOMAIN }}
           CF_ACCESS_AUD: ${{ vars.CF_ACCESS_AUD }}
           ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
           QUERY_LOG_SALT: ${{ secrets.QUERY_LOG_SALT }}
           POSTHOG_ERRORS_API_KEY: ${{ secrets.POSTHOG_ERRORS_API_KEY }}
         run: |
-          for name in CF_ACCESS_TEAM_DOMAIN CF_ACCESS_AUD ALERT_EMAIL QUERY_LOG_SALT; do
+          for name in ECR_REPOSITORY_URI CF_ACCESS_TEAM_DOMAIN CF_ACCESS_AUD ALERT_EMAIL QUERY_LOG_SALT; do
             if [ -z "${!name}" ]; then
               echo "::error::$name is not set; see CLAUDE.md 'Deploy' for the GitHub variables and secrets"
               exit 1
@@ -188,7 +205,7 @@ jobs:
           if [ -n "$POSTHOG_ERRORS_API_KEY" ]; then
             overrides+=("PostHogErrorsApiKey=$POSTHOG_ERRORS_API_KEY")
           fi
-          deploy_args=(--parameter-overrides "${overrides[@]}")
+          deploy_args=(--image-repository "$ECR_REPOSITORY_URI" --parameter-overrides "${overrides[@]}")
           if [ -n "$SAM_S3_BUCKET" ]; then
             deploy_args+=(--s3-bucket "$SAM_S3_BUCKET")
           fi
@@ -197,27 +214,29 @@ jobs:
           # fail_on_empty_changeset=false, s3_bucket and s3_prefix (never --resolve-s3).
           sam deploy "${deploy_args[@]}"
 
-      - name: Wait for the new version and commit to be served
+      - name: Wait for the new versions and commit to be served
         env:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
         run: |
           expected_version=$(tr -d '[:space:]' < build/library.version)
+          expected_flowsheet=$(tr -d '[:space:]' < build/flowsheet.version)
           deadline=$(( $(date +%s) + 300 ))
           while [ "$(date +%s)" -lt "$deadline" ]; do
-            if IFS=$'\t' read -r served commit < <(scripts/read_healthz.sh "$SITE"); then
-              if [ "$served" = "$expected_version" ] && [ "$commit" = "$GITHUB_SHA" ]; then
-                echo "Serving library_version=$served commit=$commit"
+            if IFS=$'\t' read -r served flowsheet_served commit < <(scripts/read_healthz.sh "$SITE"); then
+              if [ "$served" = "$expected_version" ] && [ "$flowsheet_served" = "$expected_flowsheet" ] && [ "$commit" = "$GITHUB_SHA" ]; then
+                echo "Serving library_version=$served flowsheet_version=$flowsheet_served commit=$commit"
                 exit 0
               fi
             else
               served="unreachable"
+              flowsheet_served="unreachable"
               commit="unreachable"
             fi
-            echo "Still serving version=$served commit=$commit; waiting for version=$expected_version commit=$GITHUB_SHA"
+            echo "Still serving library=$served flowsheet=$flowsheet_served commit=$commit; waiting for library=$expected_version flowsheet=$expected_flowsheet commit=$GITHUB_SHA"
             sleep 15
           done
-          echo "::error::catalog.wxyc.org did not serve version=$expected_version commit=$GITHUB_SHA within 5 minutes of the deploy"
+          echo "::error::catalog.wxyc.org did not serve library=$expected_version flowsheet=$expected_flowsheet commit=$GITHUB_SHA within 5 minutes of the deploy"
           exit 1
 
   # Copied from WXYC/discogs-etl sync-library.yml's "Notify Slack on failure" step, as its own job so that a failure

@@ -18,9 +18,17 @@ Parameters:
   GitHubOrg:
     Type: String
     Default: WXYC
+  GitHubOrgId:
+    Type: String
+    Default: '10575349'
+    Description: Immutable GitHub organization ID (from /repos/WXYC/catalog-explorer/actions/oidc/customization/sub).
   RepoName:
     Type: String
     Default: catalog-explorer
+  RepoId:
+    Type: String
+    Default: '1479777023'
+    Description: Immutable GitHub repository ID (from /repos/WXYC/catalog-explorer/actions/oidc/customization/sub).
   OidcProviderArn:
     Type: String
     Default: ''
@@ -81,8 +89,9 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                # Exact match on the ref: no other branch, tag or fork PR can assume this role.
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubOrg}/${RepoName}:ref:refs/heads/main
+                # Exact match on the immutable subject and ref: no other branch, tag, fork PR, or renamed repo can
+                # assume this role (GitHub sets use_immutable_subject=true on this repo).
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubOrg}@${GitHubOrgId}/${RepoName}@${RepoId}:ref:refs/heads/main
       Policies:
         - PolicyName: catalog-explorer-sam-deploy
           PolicyDocument:

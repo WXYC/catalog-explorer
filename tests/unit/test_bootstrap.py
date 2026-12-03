@@ -52,7 +52,7 @@ def test_trust_is_pinned_to_main_of_this_repo() -> None:
     condition = statement["Condition"]["StringEquals"]
     assert condition["token.actions.githubusercontent.com:aud"] == "sts.amazonaws.com"
     assert resolve(condition["token.actions.githubusercontent.com:sub"]) == (
-        "repo:WXYC/catalog-explorer:ref:refs/heads/main"
+        "repo:WXYC@10575349/catalog-explorer@1479777023:ref:refs/heads/main"
     )
 
 

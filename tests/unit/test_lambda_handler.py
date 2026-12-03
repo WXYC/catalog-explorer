@@ -75,6 +75,7 @@ def test_healthz_reports_the_version_and_commit_in_the_bundle(handler: LambdaHan
     assert json.loads(body(response)) == {
         "ok": True,
         "library_version": "2026-12-02T01:35:50Z",
+        "flowsheet_version": "unknown",
         "commit": "unknown",
     }
 

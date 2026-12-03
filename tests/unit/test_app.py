@@ -67,7 +67,12 @@ async def test_no_catalog_explorer_plugin_is_loaded(root: Path) -> None:
 async def test_healthz_reports_the_bundled_version(root: Path) -> None:
     async with client(app_module.create_app()) as c:
         response = await c.get("/healthz")
-    assert response.json() == {"ok": True, "library_version": "2026-12-01T01:35:50Z", "commit": "unknown"}
+    assert response.json() == {
+        "ok": True,
+        "library_version": "2026-12-01T01:35:50Z",
+        "flowsheet_version": "unknown",
+        "commit": "unknown",
+    }
 
 
 def test_root_prefers_explicit_override_then_lambda_task_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

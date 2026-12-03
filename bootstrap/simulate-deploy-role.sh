@@ -86,6 +86,8 @@ check allowed cloudwatch:PutMetricAlarm "arn:aws:cloudwatch:${REGION}:${ACCOUNT}
 check allowed logs:CreateLogGroup "${LOG_GROUP}:*"
 check allowed logs:ListTagsForResource "$LOG_GROUP"
 check allowed logs:DescribeLogGroups "*"
+check allowed ecr:GetAuthorizationToken "*"
+check allowed ecr:PutImage "arn:aws:ecr:${REGION}:${ACCOUNT}:repository/catalog-explorer"
 check allowed iam:CreateRole "$EXEC_ROLE"
 check allowed iam:PassRole "$EXEC_ROLE" --context-entries "$(passed_to lambda.amazonaws.com)"
 check allowed iam:AttachRolePolicy "$EXEC_ROLE" --context-entries "$(policy_arn "$BASIC_EXECUTION")"
@@ -112,6 +114,7 @@ check implicitDeny lambda:UpdateFunctionCode "arn:aws:lambda:${REGION}:${ACCOUNT
 check implicitDeny apigateway:DELETE "$DOMAIN"
 check implicitDeny apigateway:POST "${APIGW}:/domainnames/api.wxyc.org/apimappings"
 check implicitDeny acm:DeleteCertificate "arn:aws:acm:${REGION}:${ACCOUNT}:certificate/00000000-0000-0000-0000-000000000000"
+check implicitDeny ecr:PutImage "arn:aws:ecr:${REGION}:${ACCOUNT}:repository/wxyc-canary"
 
 echo
 echo "Expected simulator artifacts (NOT policy gaps; see the header):"

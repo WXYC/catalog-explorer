@@ -13,12 +13,12 @@ FUNCTION = RESOURCES["CatalogExplorerFunction"]["Properties"]
 
 def test_function_shape() -> None:
     assert FUNCTION["FunctionName"] == "catalog-explorer"
-    assert FUNCTION["Runtime"] == "python3.12"
+    assert FUNCTION["PackageType"] == "Image"
     assert FUNCTION["Architectures"] == ["x86_64"]
-    assert FUNCTION["Handler"] == "catalog_explorer.lambda_handler.handler"
-    assert FUNCTION["CodeUri"] == "build/"
-    assert FUNCTION["MemorySize"] == 1024
+    assert FUNCTION["MemorySize"] == 1536
     assert FUNCTION["Timeout"] == 10
+    metadata = RESOURCES["CatalogExplorerFunction"]["Metadata"]
+    assert metadata == {"Dockerfile": "Dockerfile", "DockerContext": "."}
 
 
 def test_reserved_concurrency_allows_one_page_of_parallel_asset_fetches() -> None:

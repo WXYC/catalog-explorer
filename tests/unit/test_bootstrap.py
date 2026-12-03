@@ -12,7 +12,12 @@ TEMPLATE = load_template(Path(__file__).parents[2] / "bootstrap" / "deploy-role.
 RESOURCES: dict[str, Any] = TEMPLATE["Resources"]
 ROLE = RESOURCES["DeployRole"]["Properties"]
 STATEMENTS: list[dict[str, Any]] = [s for p in ROLE["Policies"] for s in p["PolicyDocument"]["Statement"]]
-UNSCOPABLE_READS = {"cloudformation:ListStacks", "cloudformation:ValidateTemplate", "logs:DescribeLogGroups"}
+UNSCOPABLE_READS = {
+    "cloudformation:ListStacks",
+    "cloudformation:ValidateTemplate",
+    "logs:DescribeLogGroups",
+    "ecr:GetAuthorizationToken",
+}
 """Actions IAM cannot scope to a resource, so they are granted on ``*``; nothing else may be."""
 ACCOUNT = "203767826763"
 SUBSTITUTIONS = {
@@ -121,7 +126,7 @@ def test_sam_artifacts_are_writable_only_under_this_stacks_prefix() -> None:
     ]
 
 
-@pytest.mark.parametrize("logical_id", ["Certificate", "CustomDomain"])
+@pytest.mark.parametrize("logical_id", ["Certificate", "CustomDomain", "Repository"])
 def test_certificate_and_domain_survive_a_stack_deletion(logical_id: str) -> None:
     assert RESOURCES[logical_id]["DeletionPolicy"] == "Retain"
     assert RESOURCES[logical_id]["UpdateReplacePolicy"] == "Retain"

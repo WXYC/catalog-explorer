@@ -1,7 +1,7 @@
 title: WXYC Catalog Explorer
 description_html: |-
   <p>Read-only SQL over the WXYC library catalog (<code>library</code>) and full broadcast flowsheet archive (<code>flowsheet</code>), refreshed daily from Backend-Service and discogs-etl. Holds catalog and broadcast history only: no user accounts, emails, or legal names.</p>
-  <p>Queries stop after 15 seconds and return at most 2,000 rows. Use <code>LIMIT</code>, indexed columns (<code>add_time</code>, <code>artist_name COLLATE NOCASE</code>, <code>show_id</code>, <code>legacy_release_id</code>), and the full-text indexes (<code>library_fts</code>, <code>flowsheet_fts</code>) for fast text searches.</p>
+  <p>Queries stop after 10 seconds and return at most 2,000 rows. Use <code>LIMIT</code>, indexed columns (<code>add_time</code>, <code>artist_name COLLATE NOCASE</code>, <code>show_id</code>, <code>legacy_release_id</code>), and the full-text indexes (<code>library_fts</code>, <code>flowsheet_fts</code>) for fast text searches.</p>
 source: library.db, published by WXYC/discogs-etl's daily library sync
 source_url: https://github.com/WXYC/library-metadata-lookup/releases/tag/streaming-data-v1
 about: catalog-explorer
@@ -71,6 +71,7 @@ databases:
     tables:
       flowsheet:
         description: Every logged flowsheet entry (tracks, show markers, talksets, breakpoints, spotlights).
+        fts_table: flowsheet_fts
         columns:
           id: Flowsheet entry id.
           show_id: Joins to shows.id.

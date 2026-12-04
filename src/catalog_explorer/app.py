@@ -31,7 +31,7 @@ POSTHOG_RUN_CEILING = 2
 """ERROR events reported per execution environment: this service's row in the error-tracking budget table."""
 
 SETTINGS: dict[str, Any] = {
-    "sql_time_limit_ms": 15000,
+    "sql_time_limit_ms": 10000,
     "max_returned_rows": 2000,
     "default_page_size": 100,
     "allow_facet": True,

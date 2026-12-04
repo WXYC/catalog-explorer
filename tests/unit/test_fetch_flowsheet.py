@@ -140,6 +140,8 @@ def test_fetch_flowsheet_db_paginates_decompresses_and_validates(tmp_path: Path)
             )
         ]
         assert fts_hits == ["Juana Molina"]
+        (fts_sql,) = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'flowsheet_fts'").fetchone()
+        assert 'content="flowsheet"' in fts_sql
         (show_name,) = conn.execute("SELECT show_name FROM shows WHERE id = 10").fetchone()
         assert show_name == "BBQ Hour"
     finally:

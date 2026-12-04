@@ -130,6 +130,16 @@ def test_fetch_flowsheet_db_paginates_decompresses_and_validates(tmp_path: Path)
     try:
         artists = [r[0] for r in conn.execute("SELECT artist_name FROM flowsheet ORDER BY id")]
         assert artists == ["Stereolab", "Juana Molina"]
+        fts_hits = [
+            r[0]
+            for r in conn.execute(
+                "SELECT f.artist_name FROM flowsheet f "
+                "WHERE f.id IN ("
+                "SELECT rowid FROM flowsheet_fts WHERE flowsheet_fts MATCH 'artist_name:\"Juana Molina\"'"
+                ")"
+            )
+        ]
+        assert fts_hits == ["Juana Molina"]
         (show_name,) = conn.execute("SELECT show_name FROM shows WHERE id = 10").fetchone()
         assert show_name == "BBQ Hour"
     finally:

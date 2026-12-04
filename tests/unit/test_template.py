@@ -15,8 +15,8 @@ def test_function_shape() -> None:
     assert "FunctionName" not in FUNCTION  # generated catalog-explorer-* name allows zero-downtime replacement
     assert FUNCTION["PackageType"] == "Image"
     assert FUNCTION["Architectures"] == ["x86_64"]
-    assert FUNCTION["MemorySize"] == 1536
-    assert FUNCTION["Timeout"] == 10
+    assert FUNCTION["MemorySize"] == 3008
+    assert FUNCTION["Timeout"] == 25
     metadata = RESOURCES["CatalogExplorerFunction"]["Metadata"]
     assert metadata == {"Dockerfile": "Dockerfile", "DockerContext": "."}
 

@@ -1,7 +1,7 @@
 title: WXYC Catalog Explorer
 description_html: |-
   <p>Read-only SQL over the WXYC library catalog (<code>library</code>) and full broadcast flowsheet archive (<code>flowsheet</code>), refreshed daily from Backend-Service and discogs-etl. Holds catalog and broadcast history only: no user accounts, emails, or legal names.</p>
-  <p>Queries stop after 3 seconds and return at most 2,000 rows. Use <code>LIMIT</code>, indexed columns (<code>add_time</code>, <code>artist_name</code>, <code>show_id</code>, <code>legacy_release_id</code>), and <code>library_fts</code> for big searches.</p>
+  <p>Queries stop after 15 seconds and return at most 2,000 rows. Use <code>LIMIT</code>, indexed columns (<code>add_time</code>, <code>artist_name COLLATE NOCASE</code>, <code>show_id</code>, <code>legacy_release_id</code>), and the full-text indexes (<code>library_fts</code>, <code>flowsheet_fts</code>) for fast text searches.</p>
 source: library.db, published by WXYC/discogs-etl's daily library sync
 source_url: https://github.com/WXYC/library-metadata-lookup/releases/tag/streaming-data-v1
 about: catalog-explorer
@@ -100,12 +100,16 @@ databases:
           limit 100
       plays_by_artist:
         title: Plays by an artist
-        description: Broadcast plays matching an artist name (use % wildcards, e.g. %Stereolab%).
+        description: Broadcast plays matching an artist name (powered by flowsheet_fts; e.g. Stereolab or Juana Molina).
         sql: |-
-          select add_time, artist_name, track_title, album_title, record_label, dj_name, show_id
-          from flowsheet
-          where entry_type = 'track' and artist_name like :artist
-          order by add_time desc
+          select f.add_time, f.artist_name, f.track_title, f.album_title, f.record_label, f.dj_name, f.show_id
+          from flowsheet f
+          where f.id in (
+            select rowid from flowsheet_fts
+            where flowsheet_fts match 'artist_name:"' || replace(:artist, '"', '""') || '"'
+          )
+            and f.entry_type = 'track'
+          order by f.add_time desc
           limit 500
       most_played_artists_since:
         title: Most-played artists since a date

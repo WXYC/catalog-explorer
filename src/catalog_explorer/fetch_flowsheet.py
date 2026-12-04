@@ -103,16 +103,26 @@ TABLE_SCHEMAS: dict[str, tuple[tuple[str, str], ...]] = {
 }
 
 INDEXES: tuple[str, ...] = (
-    "CREATE INDEX idx_flowsheet_add_time ON flowsheet (add_time)",
-    "CREATE INDEX idx_flowsheet_artist ON flowsheet (artist_name)",
+    "CREATE INDEX idx_flowsheet_add_time ON flowsheet (add_time DESC)",
+    "CREATE INDEX idx_flowsheet_type_add_time ON flowsheet (entry_type, add_time DESC)",
+    "CREATE INDEX idx_flowsheet_artist_nocase ON flowsheet (artist_name COLLATE NOCASE, add_time DESC)",
+    "CREATE INDEX idx_flowsheet_dj_nocase ON flowsheet (dj_name COLLATE NOCASE, add_time DESC)",
     "CREATE INDEX idx_flowsheet_show_id ON flowsheet (show_id)",
     "CREATE INDEX idx_flowsheet_legacy_release_id ON flowsheet (legacy_release_id)",
-    "CREATE INDEX idx_flowsheet_entry_type ON flowsheet (entry_type)",
-    "CREATE INDEX idx_flowsheet_dj_name ON flowsheet (dj_name)",
-    "CREATE INDEX idx_shows_start_time ON shows (start_time)",
+    "CREATE INDEX idx_shows_start_time ON shows (start_time DESC)",
     "CREATE INDEX idx_shows_specialty_id ON shows (specialty_id)",
     "CREATE INDEX idx_rotation_bin_kill ON rotation (rotation_bin, kill_date)",
     "CREATE INDEX idx_rotation_legacy_release_id ON rotation (legacy_library_release_id)",
+)
+
+FTS_DDL: tuple[str, ...] = (
+    (
+        "CREATE VIRTUAL TABLE flowsheet_fts USING fts5("
+        "artist_name, track_title, album_title, record_label, dj_name, "
+        "content='flowsheet', content_rowid='id', tokenize='unicode61 remove_diacritics 2'"
+        ")"
+    ),
+    "INSERT INTO flowsheet_fts(flowsheet_fts) VALUES('rebuild')",
 )
 
 RETRYABLE = (
@@ -317,8 +327,10 @@ def fetch_flowsheet_db(
                         after_id = next_cursor
                     conn.commit()
                     log.info("exported %s: %d rows", table, total)
-                log.info("building indexes and running ANALYZE")
+                log.info("building indexes, FTS5 table, and running ANALYZE")
                 for ddl in INDEXES:
+                    conn.execute(ddl)
+                for ddl in FTS_DDL:
                     conn.execute(ddl)
                 conn.execute("ANALYZE")
                 conn.commit()

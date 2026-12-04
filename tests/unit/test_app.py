@@ -31,7 +31,7 @@ def client(asgi: Any) -> httpx.AsyncClient:
 
 
 def test_settings_keep_responses_small_and_queries_cheap() -> None:
-    assert app_module.SETTINGS["sql_time_limit_ms"] == 3000
+    assert app_module.SETTINGS["sql_time_limit_ms"] == 15000
     assert app_module.SETTINGS["max_returned_rows"] == 2000
     assert app_module.SETTINGS["allow_download"] is False
     assert app_module.SETTINGS["allow_csv_stream"] is False

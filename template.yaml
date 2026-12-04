@@ -52,8 +52,8 @@ Resources:
       PackageType: Image
       Architectures:
         - x86_64
-      MemorySize: 1536
-      Timeout: 10
+      MemorySize: 3008
+      Timeout: 25
       # One Datasette page fetches ~7 static files in parallel over HTTP/2, and each is its own invocation, so a
       # lower cap would throttle a single DJ's page load. This caps cost and abuse, not the error budget. AWS keeps
       # 100 executions unreserved, so this needs an account limit of at least 120 (it is 1,000, checked 2026-12-01).

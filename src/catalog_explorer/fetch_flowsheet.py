@@ -119,7 +119,7 @@ FTS_DDL: tuple[str, ...] = (
     (
         "CREATE VIRTUAL TABLE flowsheet_fts USING fts5("
         "artist_name, track_title, album_title, record_label, dj_name, "
-        "content='flowsheet', content_rowid='id', tokenize='unicode61 remove_diacritics 2'"
+        "content=\"flowsheet\", content_rowid='id', tokenize='unicode61 remove_diacritics 2'"
         ")"
     ),
     "INSERT INTO flowsheet_fts(flowsheet_fts) VALUES('rebuild')",
